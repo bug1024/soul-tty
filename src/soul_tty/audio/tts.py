@@ -836,6 +836,7 @@ class StreamingSpeaker:
         self._audio_q: queue.Queue = queue.Queue(maxsize=8)
         self._resp_lock = threading.Lock()
         self._active_resp = None
+        self._error_reported = False
         target = self._macos_loop if config.TTS_BACKEND == "macos" else self._synth_loop
         self._synth_t = threading.Thread(target=target, daemon=True)
         self._play_t = (
@@ -897,6 +898,25 @@ class StreamingSpeaker:
                 continue
         return False
 
+    def _report_error(self, kind: str, exc: Exception) -> None:
+        """在交互 Dashboard 下通过 terminal.warning 暴露错误（每轮最多提示一次），避免裸 print 被备用屏吞掉。"""
+        if self._error_reported:
+            return
+        self._error_reported = True
+        try:
+            from ..ui import terminal
+
+            if kind == "synthesis" and type(exc).__name__ == "ConnectError":
+                terminal.warning(
+                    f"无法连接 TTS 服务（{config.MLX_TTS_URL}），请确认 MLX-TTS 服务已启动"
+                )
+            elif kind == "synthesis":
+                terminal.warning(f"TTS 合成失败: {exc}")
+            else:
+                terminal.warning(f"TTS 播放失败: {exc}")
+        except Exception:
+            pass
+
     def _synth_loop(self):
         with observability.bind_turn(self._turn_id):
             pipeline_started_at = time.perf_counter()
@@ -935,7 +955,7 @@ class StreamingSpeaker:
                 except Exception as e:
                     if not self._cancel.is_set():
                         observability.exception("tts.synthesis.error", "TTS 合成失败")
-                        print(f"(TTS 合成失败: {e})")
+                        self._report_error("synthesis", e)
                 if self._cancel.is_set() or self._playback_failed.is_set():
                     break
             if self._cancel.is_set() or self._playback_failed.is_set():
@@ -995,7 +1015,7 @@ class StreamingSpeaker:
                             )
                         except Exception as e:
                             if not self._cancel.is_set():
-                                print(f"(TTS 播放失败: {e})")
+                                self._report_error("playback", e)
                             self._playback_failed.set()
                             break
                 if (
@@ -1031,7 +1051,7 @@ class StreamingSpeaker:
         except Exception as e:
             if not self._cancel.is_set():
                 observability.exception("tts.playback.error", "TTS 播放失败")
-                print(f"(TTS 播放失败: {e})")
+                self._report_error("playback", e)
             self._playback_failed.set()
         finally:
             if timeline is not None:

@@ -172,6 +172,8 @@ final class StreamingResampler {
             guard let conv = AVAudioConverter(from: sourceFormat, to: targetFormat) else {
                 throw ResamplerError.converterCreationFailed
             }
+            // .none 避免首个 chunk 被吞掉半帧/累积内部延迟，确保 24k->48k 精确 1:2 产出。
+            conv.primeMethod = .none
             self.isPassthrough = false
             self.converter = conv
         }
@@ -203,7 +205,7 @@ final class StreamingResampler {
             throw ResamplerError.converterCreationFailed
         }
         let ratio = targetFormat.sampleRate / sourceFormat.sampleRate
-        let capacity = AVAudioFrameCount(ceil(Double(source.frameLength) * ratio) + 256)
+        let capacity = AVAudioFrameCount(ceil(Double(source.frameLength) * ratio) + 4096)
         guard let out = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: capacity) else {
             throw ResamplerError.converterCreationFailed
         }
