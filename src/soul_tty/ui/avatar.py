@@ -1,9 +1,11 @@
 """Chafa 头像渲染：原生像素协议 -> ANSI 像素画 -> 无头像。"""
 
+import functools
 import os
 import re
 import shutil
 import subprocess
+import weakref
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -20,6 +22,11 @@ _KITTY_SPEAKING_FRAME_NUMBERS = tuple(
 )
 _KITTY_SPEAKING_PLACEMENT_ID = 1
 _KITTY_APC = re.compile(rb"\033_G(.*?)\033\\", re.DOTALL)
+_SYNC_START = b"\033[?2026h"
+_SYNC_END = b"\033[?2026l"
+_LAST_UPLOADED_KITTY: "weakref.WeakKeyDictionary[object, bytes]" = (
+    weakref.WeakKeyDictionary()
+)
 
 
 @dataclass(frozen=True)
@@ -31,6 +38,8 @@ class AvatarRender:
 
 
 def _native_format() -> str | None:
+    if os.environ.get("TMUX") or os.environ.get("STY"):
+        return None
     term = os.environ.get("TERM", "").lower()
     program = os.environ.get("TERM_PROGRAM", "").lower()
     if (
@@ -195,14 +204,25 @@ def write_native_at(
         )
         if size is not None and hidden is not None:
             width, _ = size
-            # 静态与说话状态统一采用隐藏传输 + 固定 placement，避免
-            # Ghostty 对 a=T 和 a=p 使用不同的显示几何。
-            buffer.write(
-                f"\033_Ga=d,d=N,I={_KITTY_IMAGE_NUMBER},q=2\033\\".encode(
-                    "ascii"
+            # 同一张静态图若已上传到 _KITTY_IMAGE_NUMBER，直接发 ~50B placement 复用，
+            # 不重复传输数十~数百 KB 的 base64 图像数据。
+            already_uploaded = False
+            try:
+                already_uploaded = _LAST_UPLOADED_KITTY.get(buffer) == render.native
+            except TypeError:
+                already_uploaded = False
+            buffer.write(_SYNC_START)
+            if not already_uploaded:
+                buffer.write(
+                    f"\033_Ga=d,d=N,I={_KITTY_IMAGE_NUMBER},q=2\033\\".encode(
+                        "ascii"
+                    )
                 )
-            )
-            buffer.write(hidden)
+                buffer.write(hidden)
+                try:
+                    _LAST_UPLOADED_KITTY[buffer] = render.native
+                except TypeError:
+                    pass
             buffer.write(f"\033[{row};{column}H".encode("ascii"))
             buffer.write(
                 (
@@ -211,6 +231,7 @@ def write_native_at(
                     f"C=1,q=2\033\\"
                 ).encode("ascii")
             )
+            buffer.write(_SYNC_END)
             buffer.write(b"\0338")
             buffer.flush()
             return True
@@ -236,10 +257,9 @@ def hide_native_avatar(output) -> bool:
     return True
 
 
-def _kitty_display_size(render: AvatarRender) -> tuple[int, int] | None:
-    if render.native is None or render.protocol != "kitty":
-        return None
-    match = _KITTY_APC.search(render.native)
+@functools.lru_cache(maxsize=64)
+def _kitty_display_size_cached(native: bytes) -> tuple[int, int] | None:
+    match = _KITTY_APC.search(native)
     if match is None:
         return None
     controls = match.group(1).partition(b";")[0]
@@ -253,6 +273,39 @@ def _kitty_display_size(render: AvatarRender) -> tuple[int, int] | None:
     return (width, height) if width > 0 and height > 0 else None
 
 
+def _kitty_display_size(render: AvatarRender) -> tuple[int, int] | None:
+    if render.native is None or render.protocol != "kitty":
+        return None
+    return _kitty_display_size_cached(render.native)
+
+
+@functools.lru_cache(maxsize=64)
+def _rewrite_kitty_hidden_payload_cached(
+    native: bytes,
+    image_number: int,
+) -> bytes | None:
+    """只改写第 0 个分块（count=1）并缓存结果，避免每次切换对整图全部 base64 分块跑正则。"""
+    def rewrite(match: re.Match[bytes]) -> bytes:
+        body = match.group(1)
+        controls, separator, data = body.partition(b";")
+        parts = controls.split(b",") if controls else []
+        kept = []
+        for part in parts:
+            key = part.split(b"=", 1)[0]
+            if key not in {b"a", b"c", b"r", b"i", b"I", b"p", b"z", b"X"}:
+                kept.append(part)
+        prefix = [
+            b"a=t",
+            f"I={image_number}".encode("ascii"),
+        ]
+        controls = b",".join([*prefix, *kept])
+        rewritten = controls + (separator + data if separator else b"")
+        return b"\033_G" + rewritten + b"\033\\"
+
+    payload, count = _KITTY_APC.subn(rewrite, native.rstrip(b"\r\n"), count=1)
+    return payload if count else None
+
+
 def _rewrite_kitty_hidden_payload(
     render: AvatarRender,
     *,
@@ -261,30 +314,7 @@ def _rewrite_kitty_hidden_payload(
     """把 Chafa 的直接显示分块改写为带稳定编号的隐藏图片。"""
     if render.native is None or render.protocol != "kitty":
         return None
-    first = True
-
-    def rewrite(match: re.Match[bytes]) -> bytes:
-        nonlocal first
-        body = match.group(1)
-        controls, separator, data = body.partition(b";")
-        parts = controls.split(b",") if controls else []
-        if first:
-            first = False
-            kept = []
-            for part in parts:
-                key = part.split(b"=", 1)[0]
-                if key not in {b"a", b"c", b"r", b"i", b"I", b"p", b"z", b"X"}:
-                    kept.append(part)
-            prefix = [
-                b"a=t",
-                f"I={image_number}".encode("ascii"),
-            ]
-            controls = b",".join([*prefix, *kept])
-        rewritten = controls + (separator + data if separator else b"")
-        return b"\033_G" + rewritten + b"\033\\"
-
-    payload, count = _KITTY_APC.subn(rewrite, render.native.rstrip(b"\r\n"))
-    return payload if count and not first else None
+    return _rewrite_kitty_hidden_payload_cached(render.native, image_number)
 
 
 def prepare_native_frames(
@@ -331,6 +361,7 @@ def show_native_frame_at(
     if buffer is None:
         return False
     placement = _KITTY_SPEAKING_PLACEMENT_ID
+    buffer.write(_SYNC_START)
     for number in _KITTY_SPEAKING_FRAME_NUMBERS:
         buffer.write(
             f"\033_Ga=d,d=n,I={number},p={placement},q=2\033\\".encode(
@@ -347,6 +378,7 @@ def show_native_frame_at(
         ).encode("ascii")
     )
     buffer.write(b"\0338")
+    buffer.write(_SYNC_END)
     buffer.flush()
     return True
 
@@ -363,5 +395,20 @@ def hide_native_frames(output) -> bool:
                 "ascii"
             )
         )
+    buffer.flush()
+    return True
+
+
+def cleanup_native_images(output) -> bool:
+    """退出时用 d=N 释放终端内缓存的 Kitty 图片显存，避免跨启动堆积。"""
+    buffer = getattr(output, "buffer", None)
+    if buffer is None:
+        return False
+    try:
+        _LAST_UPLOADED_KITTY.pop(buffer, None)
+    except TypeError:
+        pass
+    for number in (_KITTY_IMAGE_NUMBER, *_KITTY_SPEAKING_FRAME_NUMBERS):
+        buffer.write(f"\033_Ga=d,d=N,I={number},q=2\033\\".encode("ascii"))
     buffer.flush()
     return True

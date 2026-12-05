@@ -68,6 +68,8 @@ def build_emotion_context(
         state = state[:-3] + f"状态，{intensity_word}。"
     elif intensity_word and state.endswith("情绪。"):
         state = state[:-3] + f"情绪，{intensity_word}。"
+    elif intensity_word and state.endswith("。"):
+        state = state[:-1] + f"（{intensity_word}）。"
     expression_line = _EXPRESSION_LINES.get(expression, "")
 
     lines = [

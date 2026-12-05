@@ -130,16 +130,18 @@ class AgencyService:
                 )
 
     def close(self) -> None:
-        # 先停 writer，再同步写最终快照；避免一个较旧的排队快照在最终写后
-        # 才落盘，把最新状态覆盖回去。
-        try:
-            self._writes.get_nowait()
-        except queue.Empty:
-            pass
-        try:
-            self._writes.put_nowait(None)
-        except queue.Full:
-            return
+        # 先可靠投递停止哨兵并等待 writer 退出，再同步写最终快照；
+        # 避免并发 _schedule_save 塞满队列导致早退漏写最新状态。
+        for _ in range(4):
+            try:
+                self._writes.get_nowait()
+            except queue.Empty:
+                pass
+            try:
+                self._writes.put_nowait(None)
+                break
+            except queue.Full:
+                continue
         self._writer.join(timeout=1.0)
         try:
             save_state(self.state_path, self.state)

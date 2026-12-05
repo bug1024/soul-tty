@@ -78,6 +78,8 @@ def load_emotion_state(persona_id: str, base_dir: Path) -> dict | None:
         return None
 
 
+from ..atomic_io import atomic_write_text
+
 def save_emotion_state(
     persona_id: str,
     base_dir: Path,
@@ -86,21 +88,18 @@ def save_emotion_state(
     emotion: EmotionVector,
     updated_at: str,
 ) -> None:
-    """写入 emotion/{persona_id}.json（原子替换）。"""
+    """写入 emotion/{persona_id}.json（原子替换 + 0o600 + fsync）。"""
     path = _persona_path(persona_id, base_dir)
-    path.parent.mkdir(parents=True, exist_ok=True)
     payload = {
         "session_id": session_id,
         "baseline": baseline.to_dict(),
         "emotion": emotion.to_dict(),
         "updated_at": updated_at,
     }
-    temporary = path.with_suffix(".tmp")
-    temporary.write_text(
+    atomic_write_text(
+        path,
         json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8",
     )
-    temporary.replace(path)
 
 
 def load_runtime(base_dir: Path) -> int:
@@ -116,15 +115,12 @@ def load_runtime(base_dir: Path) -> int:
 
 
 def save_runtime(base_dir: Path, total_sessions: int) -> None:
-    """写入 runtime.json（原子替换）。"""
+    """写入 runtime.json（原子替换 + 0o600 + fsync）。"""
     path = _runtime_path(base_dir)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_suffix(".tmp")
-    temporary.write_text(
+    atomic_write_text(
+        path,
         json.dumps({"total_sessions": total_sessions}, ensure_ascii=False) + "\n",
-        encoding="utf-8",
     )
-    temporary.replace(path)
 
 
 def new_session_id() -> str:

@@ -193,16 +193,16 @@ class EmotionService:
                 self._emotion = updater.apply_decay(
                     self._emotion, self.baseline, rate=self._decay_rate
                 )
-            snap = self.snapshot()
-            self._persist(snap)
+                snap = self.snapshot()
+                self._persist(snap)
+                self._prev_mood = snap.mood
+                self._prev_intensity = snap.intensity
+                self._prev_expression = snap.expression
             if self._on_update is not None:
                 try:
                     self._on_update(snap)
                 except Exception:
                     pass
-            self._prev_mood = snap.mood
-            self._prev_intensity = snap.intensity
-            self._prev_expression = snap.expression
 
     def stop(self) -> None:
         self._stop.set()

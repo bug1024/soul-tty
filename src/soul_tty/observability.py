@@ -31,6 +31,18 @@ _CONFIGURED_PATH: Path | None = None
 _LOGGER = logging.getLogger("soul_tty")
 
 
+_RESERVED_ENVELOPE_KEYS = frozenset({
+    "ts",
+    "level",
+    "logger",
+    "event",
+    "session_id",
+    "turn_id",
+    "thread",
+    "message",
+})
+
+
 class _JsonFormatter(logging.Formatter):
     def format(self, record: logging.LogRecord) -> str:
         payload: dict[str, Any] = {
@@ -47,7 +59,9 @@ class _JsonFormatter(logging.Formatter):
         }
         fields = getattr(record, "event_fields", None)
         if isinstance(fields, dict):
-            payload.update(fields)
+            for key, value in fields.items():
+                if key not in _RESERVED_ENVELOPE_KEYS:
+                    payload[key] = value
         if record.exc_info:
             payload["exception"] = self.formatException(record.exc_info)
         return json.dumps(payload, ensure_ascii=False, default=str)
@@ -83,12 +97,13 @@ def configure() -> Path | None:
     warnings.simplefilter("default")
 
     def thread_hook(args: threading.ExceptHookArgs) -> None:
+        thread_name = args.thread.name if args.thread is not None else "unknown"
         _LOGGER.error(
             "后台线程未捕获异常",
             exc_info=(args.exc_type, args.exc_value, args.exc_traceback),
             extra={
                 "event_name": "error.thread_uncaught",
-                "event_fields": {"failed_thread": args.thread.name},
+                "event_fields": {"failed_thread": thread_name},
             },
         )
 

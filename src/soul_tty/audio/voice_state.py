@@ -239,7 +239,9 @@ class VoiceStateService:
         """
         if not pcm or not config.VOICE_STATE_ENABLED:
             return None
-        duration_ms = int(len(pcm) / 16)
+        # 16kHz int16 mono = 32 bytes/ms
+        bytes_per_ms = max(1, (config.SAMPLE_RATE * 2) // 1000)
+        duration_ms = len(pcm) // bytes_per_ms
         if duration_ms < config.VOICE_STATE_MIN_UTTERANCE_MS:
             return None
         with self._ref_lock:
@@ -313,11 +315,18 @@ class VoiceStateService:
 
     def close(self) -> None:
         self._stop.set()
-        # 塞一个空任务让 worker 退出等待
-        try:
-            self._queue.put_nowait((0, b""))
-        except Full:
-            pass
+        # 队列满时先腾出一个空位，确保哨兵一定送达唤醒 worker。
+        for _ in range(2):
+            try:
+                self._queue.put_nowait((0, b""))
+                break
+            except Full:
+                try:
+                    self._queue.get_nowait()
+                except Empty:
+                    break
+        if self._worker.is_alive():
+            self._worker.join(timeout=1.0)
 
     # ── 内部 ────────────────────────────────────────────────────────
 

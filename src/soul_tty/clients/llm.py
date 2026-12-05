@@ -8,6 +8,8 @@
 用户可以指向同一个服务，也可以把辅助请求单独跑在小模型上。
 """
 
+import atexit
+import contextlib
 import json
 import logging
 import re
@@ -24,19 +26,61 @@ from ..network import client_options
 _SENTENCE_END = re.compile(r"[。！？!?\n]")
 _NON_WORD = re.compile(r"[\W_]+", re.UNICODE)
 
+_REAL_HTTPX_CLIENT = httpx.Client
+_HTTP_POOL: dict[tuple[str, float, bool], httpx.Client] = {}
+_HTTP_POOL_LOCK = threading.Lock()
+
+
+def _close_http_pool() -> None:
+    with _HTTP_POOL_LOCK:
+        clients = list(_HTTP_POOL.values())
+        _HTTP_POOL.clear()
+    for client in clients:
+        try:
+            client.close()
+        except Exception:
+            pass
+
+
+atexit.register(_close_http_pool)
+
+
+@contextlib.contextmanager
+def _http_client(url: str, timeout: float):
+    """生产环境复用持久 httpx.Client（保活连接池）；测试 mock 时透传 httpx.Client。"""
+    options = client_options(url, timeout)
+    if httpx.Client is not _REAL_HTTPX_CLIENT:
+        with httpx.Client(**options) as client:
+            yield client
+        return
+    key = (url.rstrip("/"), float(timeout), bool(options.get("trust_env", True)))
+    with _HTTP_POOL_LOCK:
+        client = _HTTP_POOL.get(key)
+        if client is None or client.is_closed:
+            client = _REAL_HTTPX_CLIENT(
+                **options,
+                limits=httpx.Limits(max_keepalive_connections=8, max_connections=16),
+            )
+            _HTTP_POOL[key] = client
+    yield client
+
 
 def _normalized_sentence(text: str) -> str:
     return _NON_WORD.sub("", text.lower())
 
 
-def _tail_is_repeating(text: str) -> bool:
-    """捕获没有标点的短语循环，连续三次即判定为模型退化。"""
-    compact = _normalized_sentence(text)[-240:]
+def _compact_tail_is_repeating(compact: str) -> bool:
+    """对已规范化且截断到最后 240 字的尾部做 O(1) 短语循环检测。"""
     for size in range(8, min(80, len(compact) // 3) + 1):
         unit = compact[-size:]
         if compact.endswith(unit * 3):
             return True
     return False
+
+
+def _tail_is_repeating(text: str) -> bool:
+    """捕获没有标点的短语循环，连续三次即判定为模型退化。"""
+    return _compact_tail_is_repeating(_normalized_sentence(text)[-240:])
 
 
 def pick_model(url: str, configured: str = "") -> str:
@@ -46,7 +90,7 @@ def pick_model(url: str, configured: str = "") -> str:
     """
     if configured:
         return configured
-    with httpx.Client(**client_options(url, 10)) as client:
+    with _http_client(url, 10) as client:
         resp = client.get(f"{url}/v1/models")
         resp.raise_for_status()
     models = resp.json().get("data", [])
@@ -59,24 +103,30 @@ def _parse_json_object(text: str) -> dict | None:
     """从旁路 LLM 的原始响应里取出顶层 JSON 对象。
 
     本地小模型的输出常带三种污染，逐层剥掉：
-    1. `<think>...</think>` 思考标签
+    1. `<think>...</think>`（含被 max_tokens 截断的未闭合 `<think>`）
     2. Markdown 代码围栏
-    3. JSON 前后的自然语言闲聊
+    3. JSON 前后的自然语言闲聊（即使闲聊里混有花括号也能准确解析）
 
     取不出合法的顶层对象时返回 None，调用方按「本轮无结果」处理。
     """
     if not text:
         return None
-    text = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL).strip()
-    text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text, flags=re.IGNORECASE)
-    match = re.search(r"\{.*\}", text, flags=re.DOTALL)
-    if match is None:
-        return None
-    try:
-        result = json.loads(match.group(0))
-    except (json.JSONDecodeError, TypeError):
-        return None
-    return result if isinstance(result, dict) else None
+    text = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL)
+    text = re.sub(r"<think>.*$", "", text, flags=re.DOTALL).strip()
+    text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text, flags=re.IGNORECASE).strip()
+    decoder = json.JSONDecoder()
+    idx = 0
+    while True:
+        start = text.find("{", idx)
+        if start < 0:
+            return None
+        try:
+            obj, _ = decoder.raw_decode(text, start)
+            if isinstance(obj, dict):
+                return obj
+        except (json.JSONDecodeError, ValueError):
+            pass
+        idx = start + 1
 
 
 def extract_memories(
@@ -137,7 +187,7 @@ def extract_memories(
         "chat_template_kwargs": {"enable_thinking": False},
     }
     aux_url = config._resolve_aux_url() if not config.MEMORY_LLM_URL else config.MEMORY_LLM_URL
-    with httpx.Client(**client_options(aux_url, config.MEMORY_LLM_TIMEOUT)) as client:
+    with _http_client(aux_url, config.MEMORY_LLM_TIMEOUT) as client:
         response = client.post(
             f"{aux_url}/v1/chat/completions",
             json=payload,
@@ -228,7 +278,7 @@ def generate_greeting(
         "chat_template_kwargs": {"enable_thinking": False},
     }
     aux_url = config._resolve_aux_url()
-    with httpx.Client(**client_options(aux_url, config.LLM_GREETING_TIMEOUT)) as client:
+    with _http_client(aux_url, config.LLM_GREETING_TIMEOUT) as client:
         response = client.post(
             f"{aux_url}/v1/chat/completions",
             json=payload,
@@ -285,7 +335,7 @@ def generate_outfit_greeting(
         "chat_template_kwargs": {"enable_thinking": False},
     }
     aux_url = config._resolve_aux_url()
-    with httpx.Client(**client_options(aux_url, config.LLM_GREETING_TIMEOUT)) as client:
+    with _http_client(aux_url, config.LLM_GREETING_TIMEOUT) as client:
         response = client.post(
             f"{aux_url}/v1/chat/completions",
             json=payload,
@@ -338,7 +388,7 @@ def generate_idle_emotion(
         "chat_template_kwargs": {"enable_thinking": False},
     }
     aux_url = config._resolve_aux_url()
-    with httpx.Client(**client_options(aux_url, config.LLM_GREETING_TIMEOUT)) as client:
+    with _http_client(aux_url, config.LLM_GREETING_TIMEOUT) as client:
         response = client.post(
             f"{aux_url}/v1/chat/completions",
             json=payload,
@@ -442,8 +492,8 @@ def evaluate_relationship(
         "response_format": {"type": "json_object"},
         "chat_template_kwargs": {"enable_thinking": False},
     }
-    with httpx.Client(
-        **client_options(config.RELATIONSHIP_LLM_URL, config.RELATIONSHIP_LLM_TIMEOUT)
+    with _http_client(
+        config.RELATIONSHIP_LLM_URL, config.RELATIONSHIP_LLM_TIMEOUT
     ) as client:
         response = client.post(
             f"{config.RELATIONSHIP_LLM_URL}/v1/chat/completions",
@@ -463,16 +513,33 @@ class Chat:
         self.messages = [{"role": "system", "content": config.SYSTEM_PROMPT}]
         self._private_messages: list[dict[str, str]] | None = None
         self.last_stop_reason: str | None = None
+        self._lock = threading.RLock()
+        self._resp_lock = threading.Lock()
+        self._active_resp = None
 
     def update_system_prompt(self, prompt: str) -> None:
-        """热更新 system prompt；不影响对话历史。"""
-        self.messages[0] = {"role": "system", "content": prompt}
-        if self._private_messages is not None:
-            self._private_messages[0] = {"role": "system", "content": prompt}
+        """热更新 system prompt；不影响对话历史。线程安全。"""
+        with self._lock:
+            self.messages[0] = {"role": "system", "content": prompt}
+            if self._private_messages is not None:
+                self._private_messages[0] = {"role": "system", "content": prompt}
 
     def clear_private_history(self) -> None:
         """退出私密模式时销毁隔离历史，之后绝不会被主代理请求携带。"""
-        self._private_messages = None
+        with self._lock:
+            self._private_messages = None
+
+    def abort_active(self) -> None:
+        """立即关闭当前在途流式响应，让打断时阻塞在 iter_lines() 的线程立刻解除。"""
+        with self._resp_lock:
+            resp = self._active_resp
+        if resp is not None:
+            close_fn = getattr(resp, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
 
     def ask_stream(
         self,
@@ -499,23 +566,25 @@ class Chat:
         不附带任何专属 header。
         """
         self.last_stop_reason = None
-        if private:
-            if self._private_messages is None:
-                self._private_messages = [dict(item) for item in self.messages]
-            history = self._private_messages
-        else:
-            history = self.messages
-        history.append({"role": "user", "content": text})
-        messages = history
-        temporary_context = [item for item in (recall, response_instruction) if item]
-        if temporary_context:
-            contextual_user_text = "\n\n".join(
-                (*temporary_context, f"[Current User Message]\n{text}")
-            )
-            messages = [
-                *history[:-1],
-                {"role": "user", "content": contextual_user_text},
-            ]
+        user_entry = {"role": "user", "content": text}
+        with self._lock:
+            if private:
+                if self._private_messages is None:
+                    self._private_messages = [dict(item) for item in self.messages]
+                history = self._private_messages
+            else:
+                history = self.messages
+            history.append(user_entry)
+            messages = history
+            temporary_context = [item for item in (recall, response_instruction) if item]
+            if temporary_context:
+                contextual_user_text = "\n\n".join(
+                    (*temporary_context, f"[Current User Message]\n{text}")
+                )
+                messages = [
+                    *history[:-1],
+                    {"role": "user", "content": contextual_user_text},
+                ]
         endpoint = config.PRIVATE_LLM_URL if private else config.LLM_URL
         request_model = (
             (config.PRIVATE_LLM_MODEL or self.model)
@@ -535,8 +604,11 @@ class Chat:
             "tools": [],
         }
         parts: list[str] = []
-        pending = ""
         recent_sentences: list[str] = []
+        current_sentence = ""
+        pending_unemitted = ""
+        emitted_in_sentence = False
+        tail_norm = ""
         stop_generation = False
         request_started_at = time.perf_counter()
         first_token_seen = False
@@ -550,88 +622,133 @@ class Chat:
             recall=bool(recall),
             response_mode=bool(response_instruction),
         )
+
+        def _is_recent_prefix(norm: str) -> bool:
+            if not recent_sentences:
+                return False
+            if not norm:
+                return True
+            window = recent_sentences[-8:]
+            return any(prev.startswith(norm) for prev in window)
+
         try:
-            with httpx.Client(
-                **client_options(endpoint, config.REQUEST_TIMEOUT)
-            ) as client:
+            with _http_client(endpoint, config.REQUEST_TIMEOUT) as client:
                 with client.stream(
                     "POST",
                     f"{endpoint}/v1/chat/completions",
                     json=payload,
                 ) as resp:
-                    status_code = getattr(resp, "status_code", 200)
-                    if isinstance(status_code, int) and status_code >= 400:
-                        # 流式响应的错误正文默认不会进入 HTTPStatusError；主动读取并
-                        # 写日志，避免只看到一个无法定位原因的 500。
-                        error_body = resp.read().decode(errors="replace")[:1000]
-                        observability.event(
-                            "llm.response.error",
-                            level=logging.ERROR,
-                            status_code=status_code,
-                            response_body=error_body,
-                            endpoint=endpoint,
-                        )
-                    resp.raise_for_status()
-                    for line in resp.iter_lines():
-                        if cancel is not None and cancel.is_set():
-                            break
-                        if not line.startswith("data:"):
-                            continue
-                        data = line[5:].strip()
-                        if data == "[DONE]":
-                            break
-                        try:
-                            delta = json.loads(data)["choices"][0]["delta"]
-                        except Exception:
-                            continue
-                        # 只播报正式回答；服务端即使返回 reasoning 也不能进入字幕或历史。
-                        if isinstance(delta, dict):
-                            token = delta.get("content") or ""
-                        else:
-                            token = delta if isinstance(delta, str) else ""
-                        if not token:
-                            continue
-                        token_chunks += 1
-                        if not first_token_seen:
-                            first_token_seen = True
+                    with self._resp_lock:
+                        self._active_resp = resp
+                    try:
+                        status_code = getattr(resp, "status_code", 200)
+                        if isinstance(status_code, int) and status_code >= 400:
+                            # 流式响应的错误正文默认不会进入 HTTPStatusError；主动读取并
+                            # 写日志，避免只看到一个无法定位原因的 500。
+                            error_body = resp.read().decode(errors="replace")[:1000]
                             observability.event(
-                                "llm.first_token",
-                                duration_ms=observability.elapsed_ms(request_started_at),
+                                "llm.response.error",
+                                level=logging.ERROR,
+                                status_code=status_code,
+                                response_body=error_body,
+                                endpoint=endpoint,
                             )
-                        pending += token
-                        if _tail_is_repeating("".join(parts) + pending):
-                            self.last_stop_reason = "repetition"
-                            pending = ""
-                            break
-                        while match := _SENTENCE_END.search(pending):
-                            sentence = pending[: match.end()]
-                            pending = pending[match.end() :]
-                            normalized = _normalized_sentence(sentence)
-                            if (
-                                len(normalized) >= 4
-                                and normalized in recent_sentences[-8:]
-                            ):
-                                self.last_stop_reason = "repetition"
-                                pending = ""
-                                stop_generation = True
+                        resp.raise_for_status()
+                        for line in resp.iter_lines():
+                            if cancel is not None and cancel.is_set():
                                 break
-                            parts.append(sentence)
-                            if normalized:
-                                recent_sentences.append(normalized)
-                            yield sentence
-                        if stop_generation:
-                            break
+                            if not line.startswith("data:"):
+                                continue
+                            data = line[5:].strip()
+                            if data == "[DONE]":
+                                break
+                            try:
+                                delta = json.loads(data)["choices"][0]["delta"]
+                            except Exception:
+                                continue
+                            # 只播报正式回答；服务端即使返回 reasoning 也不能进入字幕或历史。
+                            if isinstance(delta, dict):
+                                token = delta.get("content") or ""
+                            else:
+                                token = delta if isinstance(delta, str) else ""
+                            if not token:
+                                continue
+                            token_chunks += 1
+                            if not first_token_seen:
+                                first_token_seen = True
+                                observability.event(
+                                    "llm.first_token",
+                                    duration_ms=observability.elapsed_ms(request_started_at),
+                                )
+                            token_norm = _normalized_sentence(token)
+                            if token_norm:
+                                tail_norm = (tail_norm + token_norm)[-240:]
+                                if _compact_tail_is_repeating(tail_norm):
+                                    self.last_stop_reason = "repetition"
+                                    pending_unemitted = ""
+                                    break
+                            remaining = token
+                            while match := _SENTENCE_END.search(remaining):
+                                piece = remaining[: match.end()]
+                                remaining = remaining[match.end() :]
+                                full_sentence = current_sentence + piece
+                                normalized = _normalized_sentence(full_sentence)
+                                if (
+                                    len(normalized) >= 4
+                                    and normalized in recent_sentences[-8:]
+                                ):
+                                    self.last_stop_reason = "repetition"
+                                    pending_unemitted = ""
+                                    current_sentence = ""
+                                    emitted_in_sentence = False
+                                    stop_generation = True
+                                    break
+                                to_emit = pending_unemitted + piece
+                                pending_unemitted = ""
+                                current_sentence = ""
+                                emitted_in_sentence = False
+                                if normalized:
+                                    recent_sentences.append(normalized)
+                                if to_emit:
+                                    parts.append(to_emit)
+                                    yield to_emit
+                            if stop_generation:
+                                break
+                            if remaining:
+                                current_sentence += remaining
+                                pending_unemitted += remaining
+                                # 前缀安全门控：只要当前句不是近期句子的前缀，就立即流式
+                                # yield 给终端和 _SemanticSpeechBuffer，不再等整句结束！
+                                if emitted_in_sentence or not _is_recent_prefix(
+                                    _normalized_sentence(current_sentence)
+                                ):
+                                    emitted_in_sentence = True
+                                    chunk_out = pending_unemitted
+                                    pending_unemitted = ""
+                                    parts.append(chunk_out)
+                                    yield chunk_out
+                    finally:
+                        with self._resp_lock:
+                            if self._active_resp is resp:
+                                self._active_resp = None
         except Exception:
-            observability.exception(
-                "llm.request.error",
-                "主 LLM 流式请求失败",
-                duration_ms=observability.elapsed_ms(request_started_at),
-                endpoint=endpoint,
-            )
-            raise
-        if pending.strip() and not (cancel is not None and cancel.is_set()):
-            parts.append(pending)
-            yield pending
+            if cancel is not None and cancel.is_set():
+                # 主动打断关闭底层流导致的异常视为正常取消，不记 error 也不抛出。
+                pass
+            else:
+                with self._lock:
+                    if history and history[-1] is user_entry:
+                        history.pop()
+                observability.exception(
+                    "llm.request.error",
+                    "主 LLM 流式请求失败",
+                    duration_ms=observability.elapsed_ms(request_started_at),
+                    endpoint=endpoint,
+                )
+                raise
+        if pending_unemitted.strip() and not (cancel is not None and cancel.is_set()):
+            parts.append(pending_unemitted)
+            yield pending_unemitted
         answer = "".join(parts).strip()
         observability.event(
             "llm.request.complete",
@@ -642,37 +759,39 @@ class Chat:
             cancelled=bool(cancel is not None and cancel.is_set()),
             stop_reason=self.last_stop_reason or "complete",
         )
-        if answer:
-            # 被插话时保留已经说出的部分，下一轮上下文才与人真正听到的一致。
-            history.append({"role": "assistant", "content": answer})
-        else:
-            history.pop()  # 在首 token 前被取消，本轮不进历史
-        # 裁剪历史:system + 最近 MAX_HISTORY 轮(每轮 2 条)
-        if len(history) > 1 + config.MAX_HISTORY * 2:
-            trimmed = [history[0]] + history[-config.MAX_HISTORY * 2:]
-            if private:
-                self._private_messages = trimmed
-            else:
-                self.messages = trimmed
+        with self._lock:
+            if answer:
+                # 被插话时保留已经说出的部分，下一轮上下文才与人真正听到的一致。
+                history.append({"role": "assistant", "content": answer})
+            elif history and history[-1] is user_entry:
+                history.pop()  # 在首 token 前被取消，本轮不进历史
+            # 裁剪历史:system + 最近 MAX_HISTORY 轮(每轮 2 条)
+            if len(history) > 1 + config.MAX_HISTORY * 2:
+                trimmed = [history[0]] + history[-config.MAX_HISTORY * 2:]
+                if private:
+                    self._private_messages = trimmed
+                else:
+                    self.messages = trimmed
 
     def record_silence(self, text: str, *, private: bool = False) -> None:
         """把主动沉默作为真实对话结果记入短期上下文，但不发送 LLM 请求。"""
         self.last_stop_reason = "intentional_silence"
-        if private:
-            if self._private_messages is None:
-                self._private_messages = [dict(item) for item in self.messages]
-            history = self._private_messages
-        else:
-            history = self.messages
-        history.extend(
-            (
-                {"role": "user", "content": text},
-                {"role": "assistant", "content": "……"},
-            )
-        )
-        if len(history) > 1 + config.MAX_HISTORY * 2:
-            trimmed = [history[0]] + history[-config.MAX_HISTORY * 2:]
+        with self._lock:
             if private:
-                self._private_messages = trimmed
+                if self._private_messages is None:
+                    self._private_messages = [dict(item) for item in self.messages]
+                history = self._private_messages
             else:
-                self.messages = trimmed
+                history = self.messages
+            history.extend(
+                (
+                    {"role": "user", "content": text},
+                    {"role": "assistant", "content": "……"},
+                )
+            )
+            if len(history) > 1 + config.MAX_HISTORY * 2:
+                trimmed = [history[0]] + history[-config.MAX_HISTORY * 2:]
+                if private:
+                    self._private_messages = trimmed
+                else:
+                    self.messages = trimmed

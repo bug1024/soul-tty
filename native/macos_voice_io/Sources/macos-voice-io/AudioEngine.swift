@@ -62,8 +62,18 @@ final class AudioEngine {
     private var playbackFormat: AVAudioFormat!
 
     private var captureHandler: ((Data, Int) -> Void)?
+    private let captureHandlerLock = NSLock()
     private var tapInstalled = false
     private(set) var voiceProcessingActive = false
+
+    // 持久化重采样器与临时单声道缓冲，避免在实时音频回调里每 30ms 重建 AVAudioConverter
+    private var captureMonoFormat: AVAudioFormat?
+    private var captureMonoBuffer: AVAudioPCMBuffer?
+    private var captureResampler: StreamingResampler?
+    private var playbackResampler: StreamingResampler?
+    private var playbackResamplerRate: Int = 0
+    private let playbackResamplerLock = NSLock()
+    private var configChangeObserver: NSObjectProtocol?
 
     // 启动静音检测
     private(set) var startupPeak: Float = 0
@@ -72,9 +82,10 @@ final class AudioEngine {
     private let startupMaxFrames = 30
     // 播放生命周期追踪(commit 07+ fix)
     private var pendingPlaybackBuffers = 0
+    private var playbackScheduledSinceFlush: UInt32 = 0
     private let pendingPlaybackLock = NSLock()
     private var playbackGeneration: UInt64 = 0
-    var onPlaybackDrained: (() -> Void)?
+    var onPlaybackDrained: ((UInt32) -> Void)?
 
     init() throws {
         // 1) 检查麦克风权限
@@ -147,22 +158,74 @@ final class AudioEngine {
         // 5) 最后才构造播放 graph
         engine.attach(playerNode)
         engine.connect(playerNode, to: engine.mainMixerNode, format: playbackFormat)
+
+        // 6) 监听音频硬件配置变化（插拔耳机 / 切换蓝牙设备）并尝试自动恢复引擎
+        configChangeObserver = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange,
+            object: engine,
+            queue: nil
+        ) { [weak self] _ in
+            self?.handleConfigurationChange()
+        }
+    }
+
+    deinit {
+        if let observer = configChangeObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
+    }
+
+    private func handleConfigurationChange() {
+        fputs("[AudioEngine] AVAudioEngineConfigurationChange detected, attempting restart\n", stderr)
+        playbackResamplerLock.lock()
+        playbackResampler?.reset()
+        playbackResampler = nil
+        playbackResamplerRate = 0
+        playbackResamplerLock.unlock()
+        captureResampler?.reset()
+        if !engine.isRunning {
+            do {
+                engine.prepare()
+                try engine.start()
+                playerNode.play()
+                fputs("[AudioEngine] restarted after configuration change\n", stderr)
+            } catch {
+                fputs("[AudioEngine] restart after configuration change failed: \(error)\n", stderr)
+            }
+        }
     }
 
     /// 注册 capture tap 的回调。tap 拿到的是 48 k float,与 ``captureFormat``
-    /// 不匹配,因此内部统一经过 ``Resampler.bufferToInt16PCM`` 转 16 k int16 mono。
+    /// 不匹配,因此内部复用持久化 ``StreamingResampler`` 转 16 k int16 mono。
     func installCaptureTap(_ handler: @escaping (Data, Int) -> Void) throws {
         if tapInstalled {
             throw AudioEngineError.tapAlreadyInstalled
         }
+        captureHandlerLock.lock()
         captureHandler = handler
+        captureHandlerLock.unlock()
         let input = engine.inputNode
         let hwFormat = input.outputFormat(forBus: 0)
+        let monoFmt = AVAudioFormat(
+            commonFormat: .pcmFormatFloat32,
+            sampleRate: hwFormat.sampleRate,
+            channels: 1,
+            interleaved: false
+        )!
+        self.captureMonoFormat = monoFmt
+        self.captureMonoBuffer = AVAudioPCMBuffer(pcmFormat: monoFmt, frameCapacity: 4096)
+        self.captureResampler = try StreamingResampler(from: monoFmt, to: captureFormat)
+
         // commit 07+ fix:VPIO 下 input 可能是多通道(9ch deinterleaved)。
         // tap 必须用 hwFormat 安装,但回调里手动提取第一个通道(麦克风)做重采样。
         let frames: AVAudioFrameCount = 1440
         input.installTap(onBus: 0, bufferSize: frames, format: hwFormat) { [weak self] buffer, _ in
-            guard let self = self, let handler = self.captureHandler else { return }
+            guard let self = self else { return }
+            self.captureHandlerLock.lock()
+            let currentHandler = self.captureHandler
+            self.captureHandlerLock.unlock()
+            guard let handler = currentHandler else { return }
+
             // 提取第一个通道的数据(麦克风通道)
             let chData = buffer.floatChannelData?[0]
             var peak: Float = 0
@@ -176,10 +239,10 @@ final class AudioEngine {
             self._trackStartupPeak(peak, frameLength: frameLength)
 
             self._tapFrames += 1
-            if self._tapFrames == 1 || self._tapFrames % 50 == 0 {
+            if self.audioDebug && (self._tapFrames == 1 || self._tapFrames % 50 == 0) {
                 fputs("[AudioEngine] tap frame=\(self._tapFrames) "
                       + "len=\(frameLength) peak=\(peak)\n", stderr)
-                if self.audioDebug, let channels = buffer.floatChannelData {
+                if let channels = buffer.floatChannelData {
                     var channelPeaks: [String] = []
                     for channel in 0..<Int(buffer.format.channelCount) {
                         var channelPeak: Float = 0
@@ -194,7 +257,6 @@ final class AudioEngine {
             }
 
             do {
-                // 手动从 deinterleaved 多通道提取第一个通道(麦克风)
                 let pcm = try self._extractFirstChannel(buffer)
                 if !pcm.isEmpty {
                     handler(pcm, 16_000)
@@ -207,26 +269,47 @@ final class AudioEngine {
         tapInstalled = true
     }
 
-    /// 从多通道 ``AVAudioPCMBuffer`` 提取第一个通道(麦克风)并重采样到 16k int16 mono。
+    /// 从多通道 ``AVAudioPCMBuffer`` 提取第一个通道(麦克风)并复用持久化重采样器转到 16k int16 mono。
     private func _extractFirstChannel(_ buffer: AVAudioPCMBuffer) throws -> Data {
         guard let chData = buffer.floatChannelData?[0] else { return Data() }
-        let frameLength = Int(buffer.frameLength)
-        // 先把第一个通道数据包装成 1ch float buffer
-        let monoFloat = AVAudioPCMBuffer(
-            pcmFormat: AVAudioFormat(
+        let frameLength = buffer.frameLength
+        guard frameLength > 0 else { return Data() }
+
+        let sr = buffer.format.sampleRate
+        if captureMonoFormat == nil || captureMonoFormat!.sampleRate != sr {
+            let monoFmt = AVAudioFormat(
                 commonFormat: .pcmFormatFloat32,
-                sampleRate: buffer.format.sampleRate,
+                sampleRate: sr,
                 channels: 1,
                 interleaved: false
-            )!,
-            frameCapacity: AVAudioFrameCount(frameLength)
-        )!
-        monoFloat.frameLength = buffer.frameLength
-        if let dst = monoFloat.floatChannelData?[0] {
-            memcpy(dst, chData, frameLength * MemoryLayout<Float>.size)
+            )!
+            captureMonoFormat = monoFmt
+            captureMonoBuffer = AVAudioPCMBuffer(
+                pcmFormat: monoFmt,
+                frameCapacity: max(4096, frameLength)
+            )
+            captureResampler = try StreamingResampler(from: monoFmt, to: captureFormat)
         }
-        // 再通过 resampler 转到 16k int16 mono
-        return try Resampler.bufferToInt16PCM(monoFloat, targetSampleRate: 16_000)
+        if captureMonoBuffer == nil || captureMonoBuffer!.frameCapacity < frameLength {
+            captureMonoBuffer = AVAudioPCMBuffer(
+                pcmFormat: captureMonoFormat!,
+                frameCapacity: max(4096, frameLength)
+            )
+        }
+        guard let monoFloat = captureMonoBuffer,
+              let resampler = captureResampler else {
+            return Data()
+        }
+        monoFloat.frameLength = frameLength
+        if let dst = monoFloat.floatChannelData?[0] {
+            memcpy(dst, chData, Int(frameLength) * MemoryLayout<Float>.size)
+        }
+        let resampled = try resampler.convert(monoFloat)
+        guard resampled.frameLength > 0 else { return Data() }
+        let srcList = resampled.audioBufferList.pointee
+        guard let src = srcList.mBuffers.mData else { return Data() }
+        let bytesPerFrame = Int(resampled.format.streamDescription.pointee.mBytesPerFrame)
+        return Data(bytes: src, count: Int(resampled.frameLength) * bytesPerFrame)
     }
 
     func removeCaptureTap() throws {
@@ -235,7 +318,9 @@ final class AudioEngine {
         }
         engine.inputNode.removeTap(onBus: 0)
         tapInstalled = false
+        captureHandlerLock.lock()
         captureHandler = nil
+        captureHandlerLock.unlock()
     }
 
     /// 启动 AVAudioEngine + player。
@@ -262,23 +347,64 @@ final class AudioEngine {
     }
 
     /// 把 int16 mono PCM 推到扬声器。``sampleRate`` 任意(24k / 16k)，
-    /// 内部 resample 到 ``playbackFormat``。
-    /// 同步等待至 schedule 完成(调用方负责线程管理)。
+    /// 内部复用持久化 ``StreamingResampler`` 重采样到 ``playbackFormat``。
     func writePlayback(_ pcm: Data, sampleRate: Int) throws {
         guard !pcm.isEmpty else { return }
-        let srcFormat = AVAudioFormat(
-            commonFormat: .pcmFormatInt16,
-            sampleRate: Double(sampleRate),
-            channels: 1,
-            interleaved: true
-        )!
-        let buffer = try Resampler.int16PCMToBuffer(pcm, format: srcFormat)
-        let engineBuffer = try Resampler.resample(buffer: buffer, to: playbackFormat)
+        playbackResamplerLock.lock()
+        let resampler: StreamingResampler
+        do {
+            if let existing = playbackResampler, playbackResamplerRate == sampleRate {
+                resampler = existing
+            } else {
+                let srcFormat = AVAudioFormat(
+                    commonFormat: .pcmFormatInt16,
+                    sampleRate: Double(sampleRate),
+                    channels: 1,
+                    interleaved: true
+                )!
+                let created = try StreamingResampler(from: srcFormat, to: playbackFormat)
+                playbackResampler = created
+                playbackResamplerRate = sampleRate
+                resampler = created
+            }
+        } catch {
+            playbackResamplerLock.unlock()
+            throw error
+        }
+        let buffer: AVAudioPCMBuffer
+        let engineBuffer: AVAudioPCMBuffer
+        do {
+            buffer = try Resampler.int16PCMToBuffer(pcm, format: resampler.sourceFormat)
+            engineBuffer = try resampler.convert(buffer)
+        } catch {
+            playbackResamplerLock.unlock()
+            throw error
+        }
+        playbackResamplerLock.unlock()
+
         pendingPlaybackLock.lock()
         pendingPlaybackBuffers += 1
+        playbackScheduledSinceFlush &+= 1
         let genAtSchedule = playbackGeneration
-        let tag = pendingPlaybackBuffers
+        let scheduledCount = playbackScheduledSinceFlush
         pendingPlaybackLock.unlock()
+
+        guard engineBuffer.frameLength > 0 else {
+            pendingPlaybackLock.lock()
+            var fireCount: UInt32? = nil
+            if playbackGeneration == genAtSchedule {
+                pendingPlaybackBuffers = max(0, pendingPlaybackBuffers - 1)
+                if pendingPlaybackBuffers == 0 {
+                    fireCount = playbackScheduledSinceFlush
+                }
+            }
+            pendingPlaybackLock.unlock()
+            if let count = fireCount {
+                onPlaybackDrained?(count)
+            }
+            return
+        }
+
         playerNode.scheduleBuffer(engineBuffer, at: nil, options: [],
                                   completionCallbackType: .dataPlayedBack) { [weak self] _ in
             guard let self = self else { return }
@@ -290,24 +416,35 @@ final class AudioEngine {
             }
             self.pendingPlaybackBuffers -= 1
             let left = self.pendingPlaybackBuffers
+            let drainedCount = self.playbackScheduledSinceFlush
             self.pendingPlaybackLock.unlock()
             if left == 0 {
-                fputs("[AudioEngine] playback drained (tag=\(tag))\n", stderr)
-                self.onPlaybackDrained?()
+                if self.audioDebug {
+                    fputs("[AudioEngine] playback drained (count=\(drainedCount), sched=\(scheduledCount))\n", stderr)
+                }
+                self.onPlaybackDrained?(drainedCount)
             }
         }
     }
 
     /// 立即清空已调度但尚未播放的 buffer(打断时用)。
+    /// 必须先递增 playbackGeneration 再 stop/reset，防止被取消的回调误触发 onPlaybackDrained。
     func flushPlayback() {
+        pendingPlaybackLock.lock()
+        playbackGeneration &+= 1
+        pendingPlaybackBuffers = 0
+        playbackScheduledSinceFlush = 0
+        let gen = playbackGeneration
+        pendingPlaybackLock.unlock()
+
+        playbackResamplerLock.lock()
+        playbackResampler?.reset()
+        playbackResamplerLock.unlock()
+
         playerNode.stop()
         playerNode.reset()
-        pendingPlaybackLock.lock()
-        pendingPlaybackBuffers = 0
-        playbackGeneration += 1  // 使所有已调度 callback 无效
-        pendingPlaybackLock.unlock()
         playerNode.play()
-        fputs("[AudioEngine] playback flushed (gen=\(playbackGeneration))\n", stderr)
+        fputs("[AudioEngine] playback flushed (gen=\(gen))\n", stderr)
     }
 
     /// 0.0 = 静音,1.0 = 原始音量,>1.0 可能爆音(系统会 clip)。
@@ -315,11 +452,17 @@ final class AudioEngine {
         engine.mainMixerNode.outputVolume = max(0.0, value)
     }
 
-    /// 启动静音检测:累计前 30 个 tap 帧的 peak。
-    /// 如果启动后 1.5 秒 peak 始终 < startupSilentThreshold,上层
-    /// (main.swift handleStart) 应抛 "microphone_capture_silent"。
+    /// 启动静音检测:累计前 30 个 tap 帧的 peak（加锁防数据竞争）。
     var isStartupSilent: Bool {
+        _startupPeakLock.lock()
+        defer { _startupPeakLock.unlock() }
         return startupFrames >= startupMaxFrames && startupPeak < startupSilentThreshold
+    }
+
+    var currentStartupPeak: Float {
+        _startupPeakLock.lock()
+        defer { _startupPeakLock.unlock() }
+        return startupPeak
     }
 
     private var _tapFrames: Int = 0
@@ -330,12 +473,14 @@ final class AudioEngine {
         _startupPeakLock.lock()
         startupFrames += 1
         if peak > startupPeak { startupPeak = peak }
-        let silent = startupFrames >= startupMaxFrames && startupPeak < startupSilentThreshold
+        let framesNow = startupFrames
+        let peakNow = startupPeak
+        let silent = framesNow >= startupMaxFrames && peakNow < startupSilentThreshold
         _startupPeakLock.unlock()
         // 达到诊断阈值时打一条日志(只打一次)
-        if silent && startupFrames == startupMaxFrames {
+        if silent && framesNow == startupMaxFrames {
             fputs("[AudioEngine] WARNING: startup silent detection triggered "
-                  + "(peak=\(startupPeak) < threshold=\(startupSilentThreshold) "
+                  + "(peak=\(peakNow) < threshold=\(startupSilentThreshold) "
                   + "after \(startupMaxFrames) frames)\n", stderr)
         }
     }

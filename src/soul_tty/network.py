@@ -5,12 +5,13 @@ from urllib.parse import urlparse
 
 
 def is_local_endpoint(url: str) -> bool:
-    """判断 URL 是否明确指向 loopback；无法解析时按远程端点处理。"""
+    """判断 URL 是否指向本机或局域网（loopback / RFC1918 / .local）。"""
     hostname = (urlparse(url).hostname or "").strip().lower()
-    if hostname == "localhost":
+    if hostname == "localhost" or hostname.endswith(".local"):
         return True
     try:
-        return ipaddress.ip_address(hostname).is_loopback
+        addr = ipaddress.ip_address(hostname)
+        return addr.is_loopback or addr.is_private or addr.is_link_local
     except ValueError:
         return False
 

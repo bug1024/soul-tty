@@ -39,7 +39,17 @@ CREATE TABLE IF NOT EXISTS memories (
 );
 CREATE INDEX IF NOT EXISTS idx_memories_scope
     ON memories(scope, persona_id, type);
+CREATE INDEX IF NOT EXISTS idx_memories_scope_order
+    ON memories(scope, persona_id, type, importance DESC, id DESC);
 """
+
+_ALLOWED_ORDER_BY: frozenset[str] = frozenset({
+    "importance DESC, id DESC",
+    "id DESC",
+    "id ASC",
+    "created_at DESC, id DESC",
+    "updated_at DESC, id DESC",
+})
 
 _COLUMNS = (
     "id, scope, persona_id, type, content, importance, source, "
@@ -74,7 +84,9 @@ class MemoryStore:
     # --- 连接与建表 -------------------------------------------------
 
     def _connect(self) -> sqlite3.Connection:
-        return sqlite3.connect(self.path, timeout=self.timeout)
+        conn = sqlite3.connect(self.path, timeout=self.timeout)
+        conn.execute("PRAGMA synchronous=NORMAL")
+        return conn
 
     def _ensure_schema(self) -> bool:
         try:
@@ -91,10 +103,13 @@ class MemoryStore:
             return False
         finally:
             connection.close()
-        try:
-            self.path.chmod(0o600)
-        except OSError:
-            pass
+        for suffix in ("", "-wal", "-shm"):
+            sidecar = Path(f"{self.path}{suffix}")
+            if sidecar.exists():
+                try:
+                    sidecar.chmod(0o600)
+                except OSError:
+                    pass
         return True
 
     # --- 写入 -------------------------------------------------------
@@ -186,8 +201,13 @@ class MemoryStore:
         if types:
             clauses.append(f"type IN ({', '.join('?' * len(types))})")
             params.extend(types)
+        safe_order = (
+            order_by
+            if order_by in _ALLOWED_ORDER_BY
+            else "importance DESC, id DESC"
+        )
         where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
-        tail = f" ORDER BY {order_by}"
+        tail = f" ORDER BY {safe_order}"
         if limit is not None:
             tail += " LIMIT ?"
             params.append(int(limit))
@@ -204,6 +224,33 @@ class MemoryStore:
         finally:
             connection.close()
         return [_row_to_memory(row) for row in rows]
+
+    def summary(self, *, persona_id: str = "") -> tuple[int, int, int | None]:
+        """单条聚合 SQL 统计可见记忆数、经历数与最新 ID，避免全表反序列化。"""
+        if not self.available:
+            return (0, 0, None)
+        owner = safe_persona_id(persona_id) if persona_id else ""
+        try:
+            connection = self._connect()
+        except sqlite3.Error:
+            return (0, 0, None)
+        try:
+            row = connection.execute(
+                "SELECT "
+                "  COUNT(*), "
+                "  COALESCE(SUM(CASE WHEN scope = 'persona' AND type = 'experience' THEN 1 ELSE 0 END), 0), "
+                "  MAX(id) "
+                "FROM memories "
+                "WHERE scope = 'global' OR (scope = 'persona' AND persona_id = ? AND type = 'experience')",
+                (owner,),
+            ).fetchone()
+        except sqlite3.Error:
+            return (0, 0, None)
+        finally:
+            connection.close()
+        if not row:
+            return (0, 0, None)
+        return (int(row[0] or 0), int(row[1] or 0), int(row[2]) if row[2] is not None else None)
 
     def get(self, memory_id: int) -> Memory | None:
         if not self.available:

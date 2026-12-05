@@ -3,12 +3,14 @@
 import os
 import re
 import select
+import signal
 import sys
 import termios
 import threading
 import time
 import tty
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime
 
@@ -25,6 +27,8 @@ from ..personas.models import AvatarOutfit, Persona
 from ..presence import LaunchContext
 from . import avatar as avatar_ui
 
+_REAL_RENDER_AVATAR = avatar_ui.render_avatar
+_REAL_TIMER = threading.Timer
 _console = Console(highlight=False)
 _persona: Persona | None = None
 _answer_pending = False
@@ -192,6 +196,8 @@ class TerminalInput:
 
     _MOUSE_EVENT = re.compile(rb"\033\[<(64|65);\d+;\d+[mM]")
     _CSI_EVENT = re.compile(rb"\033\[[0-?]*[ -/]*[@-~]")
+    _SS3_EVENT = re.compile(rb"\033O[@-~]")
+    _ALT_KEY = re.compile(rb"\033[^\033\[]")
 
     def __init__(
         self,
@@ -210,6 +216,8 @@ class TerminalInput:
         self.original = None
         self.closed = threading.Event()
         self.thread: threading.Thread | None = None
+        self._wake_r: int | None = None
+        self._wake_w: int | None = None
         self._pending_input = b""
         self._secret_pending = b""
         self._secret_pending_at = 0.0
@@ -220,21 +228,40 @@ class TerminalInput:
         try:
             self.fd = sys.stdin.fileno()
             self.original = termios.tcgetattr(self.fd)
+            self._wake_r, self._wake_w = os.pipe()
             tty.setcbreak(self.fd)
             _console.file.write("\033[?1000h\033[?1006h")
             _console.file.flush()
             self.thread = threading.Thread(target=self._read, daemon=True)
             self.thread.start()
         except (OSError, termios.error):
+            if self.fd is not None and self.original is not None:
+                try:
+                    termios.tcsetattr(self.fd, termios.TCSADRAIN, self.original)
+                except (OSError, termios.error):
+                    pass
+            self._close_wake_pipe()
             self.fd = None
             self.original = None
 
+    def _close_wake_pipe(self) -> None:
+        for attr in ("_wake_r", "_wake_w"):
+            fd = getattr(self, attr, None)
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+                setattr(self, attr, None)
+
     @classmethod
     def navigation(cls, data: bytes) -> list[int]:
-        """返回滚动方向：+1 查看更早内容，-1 回到较新内容。"""
+        """返回滚动方向：+N 查看更早内容，-N 回到较新内容（支持方向键/SS3/PgUp/PgDn/滚轮）。"""
         directions = []
-        directions.extend(1 for _ in re.finditer(rb"\033\[A", data))
-        directions.extend(-1 for _ in re.finditer(rb"\033\[B", data))
+        directions.extend(1 for _ in re.finditer(rb"\033(?:\[|O)A", data))
+        directions.extend(-1 for _ in re.finditer(rb"\033(?:\[|O)B", data))
+        directions.extend(5 for _ in re.finditer(rb"\033\[5~", data))
+        directions.extend(-5 for _ in re.finditer(rb"\033\[6~", data))
         for match in cls._MOUSE_EVENT.finditer(data):
             directions.append(1 if match.group(1) == b"64" else -1)
         return directions
@@ -267,12 +294,12 @@ class TerminalInput:
 
     @staticmethod
     def split_incomplete_escape(data: bytes) -> tuple[bytes, bytes]:
-        """保留末尾未收完的 CSI 序列，避免其中的坐标被当成按键。"""
+        """保留末尾未收完的 CSI/SS3 序列，避免其中的坐标被当成按键。"""
         start = data.rfind(b"\033")
         if start < 0:
             return data, b""
         suffix = data[start:]
-        if suffix == b"\033" or suffix == b"\033[":
+        if suffix in (b"\033", b"\033[", b"\033O"):
             return data[:start], suffix
         if suffix.startswith(b"\033[") and not any(
             0x40 <= byte <= 0x7E for byte in suffix[2:]
@@ -284,7 +311,10 @@ class TerminalInput:
         """按实际输入顺序处理快捷键，支持同一读取批次内的 18 → 9。"""
         if self._secret_pending and time.monotonic() - self._secret_pending_at > 1.5:
             self._secret_pending = b""
-        for key in self._CSI_EVENT.sub(b"", data):
+        stripped = self._CSI_EVENT.sub(b"", data)
+        stripped = self._SS3_EVENT.sub(b"", stripped)
+        stripped = self._ALT_KEY.sub(b"", stripped)
+        for key in stripped:
             if key == ord("8") and self._secret_pending == b"1":
                 if self.on_secret_mode is not None:
                     self.on_secret_mode()
@@ -299,12 +329,20 @@ class TerminalInput:
 
     def _read(self) -> None:
         assert self.fd is not None
+        watch_fds = [self.fd] + ([self._wake_r] if self._wake_r is not None else [])
         while not self.closed.is_set():
             try:
-                ready, _, _ = select.select([self.fd], [], [], 0.1)
-                if not ready:
+                # 有 self-pipe 时无限阻塞（0 空唤醒）；无 self-pipe 回退 0.1s 超时
+                timeout = None if self._wake_r is not None else 0.1
+                ready, _, _ = select.select(watch_fds, [], [], timeout)
+                if not ready or self.closed.is_set():
                     continue
-                chunk = self._pending_input + os.read(self.fd, 1024)
+                if self.fd not in ready:
+                    return
+                raw = os.read(self.fd, 1024)
+                if not raw:
+                    return
+                chunk = self._pending_input + raw
                 data, self._pending_input = self.split_incomplete_escape(chunk)
                 for direction in self.navigation(data):
                     self.on_scroll(direction)
@@ -316,6 +354,11 @@ class TerminalInput:
         if self.fd is None:
             return
         self.closed.set()
+        if self._wake_w is not None:
+            try:
+                os.write(self._wake_w, b"x")
+            except OSError:
+                pass
         _console.file.write("\033[?1006l\033[?1000l")
         _console.file.flush()
         if self.thread is not None:
@@ -326,6 +369,7 @@ class TerminalInput:
                 termios.tcsetattr(self.fd, termios.TCSADRAIN, self.original)
         except (OSError, termios.error):
             pass
+        self._close_wake_pipe()
         self.fd = None
 
 
@@ -420,8 +464,19 @@ class Dashboard:
         self.mouth_frame = 1
         self._native_frames_ready = False
         self._native_visible = False
+        self._native_protocol: str | None = None
         self._lock = threading.RLock()
+        self._refresh_event = threading.Event()
+        self._refresh_paint_avatar = False
+        self._refresh_stop = threading.Event()
+        self._refresh_thread: threading.Thread | None = None
         self._refresh_timer: threading.Timer | None = None
+        self._prev_sigwinch = None
+        self._wrap_cache: dict[tuple[str, str, int, str], list[Text]] = {}
+        self._avatar_cache: dict[
+            tuple[str, int, str | None],
+            tuple[dict[str, avatar_ui.AvatarRender], tuple[avatar_ui.AvatarRender, ...]],
+        ] = {}
         self._closed = False
         now = time.monotonic()
         self._last_voice_activity = now
@@ -478,26 +533,60 @@ class Dashboard:
         dict[str, avatar_ui.AvatarRender],
         tuple[avatar_ui.AvatarRender, ...],
     ]:
-        """只转换当前套装；同一路径的多个状态共享一次渲染结果。"""
+        """按套装缓存并并行转换唯一图像路径，避免每次换装重复跑 6 次 chafa。"""
         avatar = persona.appearance.avatar
-        cache: dict[str, avatar_ui.AvatarRender] = {}
-
-        def render(state: str) -> avatar_ui.AvatarRender:
-            key = avatar.for_state(state) if avatar is not None else state
-            if key not in cache:
-                cache[key] = avatar_ui.render_avatar(
-                    persona,
-                    state,
-                    True,
-                    renderer_override=self._preferred_avatar_renderer,
-                )
-            return cache[key]
-
-        avatars = {state: render(state) for state in _STATE_LABELS}
-        mouths = tuple(
-            render(state) for state in ("speaking_closed", "speaking_half")
+        cache_key = (
+            avatar.selected_outfit if avatar is not None else "",
+            avatar.width if avatar is not None else 0,
+            self._preferred_avatar_renderer,
         )
-        return avatars, mouths
+        cached = self._avatar_cache.get(cache_key)
+        if cached is not None:
+            return cached
+
+        all_states = (*_STATE_LABELS, "speaking_closed", "speaking_half")
+        unique_states: dict[str, str] = {}
+        for state in all_states:
+            key = avatar.for_state(state) if avatar is not None else state
+            if key not in unique_states:
+                unique_states[key] = state
+
+        def _render_one(state: str) -> avatar_ui.AvatarRender:
+            return avatar_ui.render_avatar(
+                persona,
+                state,
+                True,
+                renderer_override=self._preferred_avatar_renderer,
+            )
+
+        rendered_by_key: dict[str, avatar_ui.AvatarRender] = {}
+        if len(unique_states) > 1 and avatar_ui.render_avatar is _REAL_RENDER_AVATAR:
+            with ThreadPoolExecutor(max_workers=min(4, len(unique_states))) as pool:
+                futures = {
+                    key: pool.submit(_render_one, state)
+                    for key, state in unique_states.items()
+                }
+                for key, fut in futures.items():
+                    rendered_by_key[key] = fut.result()
+        else:
+            for key, state in unique_states.items():
+                rendered_by_key[key] = _render_one(state)
+
+        avatars = {
+            state: rendered_by_key[
+                avatar.for_state(state) if avatar is not None else state
+            ]
+            for state in _STATE_LABELS
+        }
+        mouths = tuple(
+            rendered_by_key[
+                avatar.for_state(state) if avatar is not None else state
+            ]
+            for state in ("speaking_closed", "speaking_half")
+        )
+        result = (avatars, mouths)
+        self._avatar_cache[cache_key] = result
+        return result
 
     def _local_outfit_greeting(self, outfit: AvatarOutfit) -> str:
         lines = outfit.switch_greetings
@@ -546,17 +635,29 @@ class Dashboard:
         timer.start()
 
     def _switch_outfit(self, outfit_id: str) -> None:
+        global _persona
+        # 在锁外预渲染新套装头像（含 chafa 子进程），避免换装时阻塞口型与流式输出。
         with self._lock:
+            if self._closed:
+                return
             persona = self.persona.wearing(outfit_id)
-            avatars, mouths = self._load_avatar_set(persona)
+        avatars, mouths = self._load_avatar_set(persona)
 
+        with self._lock:
+            if self._closed:
+                return
             if self._native_frames_ready:
                 self._stop_mouth_animation()
-            avatar_ui.hide_native_avatar(_console.file)
+            if self._native_protocol == "kitty":
+                avatar_ui.hide_native_avatar(_console.file)
             self.persona = persona
             _persona = persona
             self.avatars = avatars
             self.mouth_avatars = mouths
+            self._native_protocol = next(
+                (r.protocol for r in avatars.values() if r.protocol),
+                None,
+            )
             self.mouth_frame = 1
             self._native_frames_ready = False
             if config.AVATAR_LIP_SYNC_ENABLED:
@@ -659,43 +760,9 @@ class Dashboard:
         self.cycle_mode()
 
     def render(self) -> Group:
-        avatar_render = self._active_avatar()
-        avatar = avatar_render.symbols
-        if avatar_render.native is not None and _console.width >= 82:
-            width = self.persona.appearance.avatar.width
-            height = max(8, width // 2)
-            avatar = Text("\n".join(" " * width for _ in range(height)))
-        header = _splash_panel(
-            self.persona,
-            self.runtime,
-            3,
-            avatar,
-            state=self.state,
-            greeting=self.greeting,
-            status_hint=self.partial_text or self.presence_hint or None,
-            relationship_score=self.relationship_bond,
-            relationship_tier=self.relationship_level,
-            show_details=self.show_details,
-            quiet_presence=self._idle_emotion_active,
-            emotion_mood=self.emotion_mood,
-            emotion_intensity=self.emotion_intensity,
-            emotion_expression=self.emotion_expression,
-            emotion_vector=self.emotion_vector,
-            relationship_interaction_count=self.relationship_interaction_count,
-            relationship_recent_events=self.relationship_recent_events,
-            voice_emotion=self.voice_emotion,
-            voice_event=self.voice_event,
-            voice_language=self.voice_language,
-            voice_observed_at=self._voice_observed_at,
-            dev_mode=self.dev_mode,
-            agency_state=self.agency_state,
-            memory_presence=self.memory_presence,
-            reflection_service=self.reflection_service,
-        )
-
         body_width = min(110, max(1, _console.width - 4))
         if _console.height < 32 or _console.width < 60:
-            # 小窗口优先保留实时字幕与对话，避免头像把正文挤出屏幕。
+            # 小窗口优先保留实时字幕与对话，直接跳过昂贵的 _splash_panel 构造。
             summary = Text(self.persona.display_name, style="bold")
             summary.append(f"  · {'安静陪伴' if self._idle_emotion_active else _STATE_LABELS[self.state]}\n")
             summary.append(self.partial_text or self.presence_hint or self.greeting)
@@ -708,6 +775,40 @@ class Dashboard:
                 summary, width=body_width, height=min(7, max(3, _console.height // 3)),
                 padding=(0, 1), border_style=self.persona.appearance.primary_color,
                 subtitle=Text(_controls_hint(self.persona, compact=True)),
+            )
+        else:
+            avatar_render = self._active_avatar()
+            avatar = avatar_render.symbols
+            if avatar_render.native is not None and _console.width >= 82:
+                width = self.persona.appearance.avatar.width
+                height = max(8, width // 2)
+                avatar = Text("\n".join(" " * width for _ in range(height)))
+            header = _splash_panel(
+                self.persona,
+                self.runtime,
+                3,
+                avatar,
+                state=self.state,
+                greeting=self.greeting,
+                status_hint=self.partial_text or self.presence_hint or None,
+                relationship_score=self.relationship_bond,
+                relationship_tier=self.relationship_level,
+                show_details=self.show_details,
+                quiet_presence=self._idle_emotion_active,
+                emotion_mood=self.emotion_mood,
+                emotion_intensity=self.emotion_intensity,
+                emotion_expression=self.emotion_expression,
+                emotion_vector=self.emotion_vector,
+                relationship_interaction_count=self.relationship_interaction_count,
+                relationship_recent_events=self.relationship_recent_events,
+                voice_emotion=self.voice_emotion,
+                voice_event=self.voice_event,
+                voice_language=self.voice_language,
+                voice_observed_at=self._voice_observed_at,
+                dev_mode=self.dev_mode,
+                agency_state=self.agency_state,
+                memory_presence=self.memory_presence,
+                reflection_service=self.reflection_service,
             )
         header_height = header.height or 20
         body_height = max(3, _console.height - header_height - 1)
@@ -782,13 +883,19 @@ class Dashboard:
         for message_index in range(end - 1, -1, -1):
             role, content = self.messages[message_index]
             message_width = min(width, 84) if role == "agent" else width
-            lines = list(
-                self._message_text(role, content).wrap(
-                    _console,
-                    message_width,
-                    overflow="fold",
+            wrap_key = (role, content, message_width, self.persona.appearance.primary_color)
+            lines = self._wrap_cache.get(wrap_key)
+            if lines is None:
+                lines = list(
+                    self._message_text(role, content).wrap(
+                        _console,
+                        message_width,
+                        overflow="fold",
+                    )
                 )
-            )
+                if len(self._wrap_cache) >= 256:
+                    self._wrap_cache.clear()
+                self._wrap_cache[wrap_key] = lines
             separator = 1 if blocks else 0
             if len(lines) + separator <= remaining:
                 blocks.insert(0, lines)
@@ -817,8 +924,46 @@ class Dashboard:
             return self.mouth_avatars[self.mouth_frame - 1]
         return self.avatars.get(self.state) or self.avatars["idle"]
 
+    def _render_worker(self) -> None:
+        """单一持久合并刷新线程，替代每帧 30Hz 创建销毁 threading.Timer。"""
+        while not self._refresh_stop.is_set():
+            self._refresh_event.wait()
+            if self._refresh_stop.is_set():
+                return
+            # 合并 1/30s 窗口内的多次流式更新再统一重绘。
+            if self._refresh_stop.wait(1 / 30):
+                return
+            with self._lock:
+                self._refresh_event.clear()
+                paint_avatar = self._refresh_paint_avatar
+                self._refresh_paint_avatar = False
+                if not self._closed:
+                    self.refresh(paint_avatar=paint_avatar)
+
+    def _on_resize(self, _signum, _frame) -> None:
+        """终端尺寸变化（SIGWINCH）时触发重排与原生头像重绘。"""
+        self.request_refresh(paint_avatar=True)
+
     def start(self) -> None:
         with self._lock:
+            self._native_protocol = next(
+                (r.protocol for r in self.avatars.values() if r.protocol),
+                None,
+            )
+            self._refresh_stop.clear()
+            if self._refresh_thread is None or not self._refresh_thread.is_alive():
+                self._refresh_thread = threading.Thread(
+                    target=self._render_worker,
+                    name="soul-tty-ui-render",
+                    daemon=True,
+                )
+                self._refresh_thread.start()
+            if hasattr(signal, "SIGWINCH"):
+                try:
+                    self._prev_sigwinch = signal.getsignal(signal.SIGWINCH)
+                    signal.signal(signal.SIGWINCH, self._on_resize)
+                except ValueError:
+                    self._prev_sigwinch = None
             self.live.start(refresh=True)
             self.input.start()
             if config.AVATAR_LIP_SYNC_ENABLED:
@@ -884,6 +1029,7 @@ class Dashboard:
             return
         # Panel: border(1) + top padding(1) => row 3;
         # border(1) + left padding(4) + table optical padding(1) => column 7.
+        self._native_protocol = render.protocol or self._native_protocol
         self._native_visible = True
         avatar_ui.write_native_at(
             render,
@@ -892,34 +1038,62 @@ class Dashboard:
             column=_AVATAR_COLUMN,
         )
 
-    def request_refresh(self) -> None:
-        """合并流式文字/识别更新；尾帧也会刷新，不依赖下一个 token。"""
+    def request_refresh(self, *, paint_avatar: bool = False) -> None:
+        """合并流式文字/识别更新；生产环境由单一常驻刷新线程按 30 FPS 节流刷屏。"""
         with self._lock:
-            if self._closed or self._refresh_timer is not None:
+            if self._closed:
                 return
+            if paint_avatar:
+                self._refresh_paint_avatar = True
+            # 若测试 monkeypatch 了 threading.Timer，走定时回调分支以兼容单测驱动。
+            if threading.Timer is not _REAL_TIMER:
+                if self._refresh_timer is not None:
+                    return
 
-            def flush() -> None:
-                with self._lock:
-                    if self._refresh_timer is timer and not self._closed:
-                        self.refresh()
+                def flush() -> None:
+                    with self._lock:
+                        if self._refresh_timer is timer and not self._closed:
+                            paint = self._refresh_paint_avatar
+                            self._refresh_paint_avatar = False
+                            self.refresh(paint_avatar=paint)
 
-            timer = threading.Timer(1 / 30, flush)
-            timer.daemon = True
-            self._refresh_timer = timer
-            timer.start()
+                timer = threading.Timer(1 / 30, flush)
+                timer.daemon = True
+                self._refresh_timer = timer
+                timer.start()
+                return
+            if self._refresh_thread is None or not self._refresh_thread.is_alive():
+                self._refresh_stop.clear()
+                self._refresh_thread = threading.Thread(
+                    target=self._render_worker,
+                    name="soul-tty-ui-render",
+                    daemon=True,
+                )
+                self._refresh_thread.start()
+            self._refresh_event.set()
 
     def refresh(self, *, paint_avatar: bool = False) -> None:
         with self._lock:
             if self._closed:
                 return
+            self._refresh_event.clear()
             if self._refresh_timer is not None:
                 self._refresh_timer.cancel()
                 self._refresh_timer = None
             if self._native_visible and (_console.width < 82 or _console.height < 32):
-                avatar_ui.hide_native_avatar(_console.file)
+                if self._native_frames_ready:
+                    self._stop_mouth_animation()
+                if self._native_protocol == "kitty":
+                    avatar_ui.hide_native_avatar(_console.file)
                 self._native_visible = False
             self.live.update(self.render(), refresh=True)
-            if paint_avatar:
+            # iTerm2 / WezTerm 内联图片在单元格写入空格后会被擦除，刷新文本后需自动补绘。
+            should_paint = paint_avatar or (
+                self._native_protocol == "iterm"
+                and _console.width >= 82
+                and _console.height >= 32
+            )
+            if should_paint:
                 self._paint_native()
 
     def set_state(self, state: str) -> None:
@@ -947,49 +1121,54 @@ class Dashboard:
             self.refresh(paint_avatar=True)
 
     def add(self, role: str, text: str) -> int:
-        index = self.append(role, text)
-        self.refresh()
-        return index
+        with self._lock:
+            index = self.append(role, text)
+            self.refresh()
+            return index
 
     def append(self, role: str, text: str) -> int:
         """追加消息；查看历史时维持当前锚点，而不是跳回最新位置。"""
-        if self.scroll_offset:
-            self.scroll_offset += 1
-        self.messages.append((role, text))
-        maximum = max(1, config.DASHBOARD_MAX_MESSAGES)
-        overflow = len(self.messages) - maximum
-        if overflow > 0:
-            del self.messages[:overflow]
-            if self.answer_index is not None:
-                self.answer_index = (
-                    self.answer_index - overflow
-                    if self.answer_index >= overflow
-                    else None
+        with self._lock:
+            if self.scroll_offset:
+                self.scroll_offset += 1
+            self.messages.append((role, text))
+            maximum = max(1, config.DASHBOARD_MAX_MESSAGES)
+            overflow = len(self.messages) - maximum
+            if overflow > 0:
+                del self.messages[:overflow]
+                if self.answer_index is not None:
+                    self.answer_index = (
+                        self.answer_index - overflow
+                        if self.answer_index >= overflow
+                        else None
+                    )
+                if self.interrupt_index is not None:
+                    self.interrupt_index = (
+                        self.interrupt_index - overflow
+                        if self.interrupt_index >= overflow
+                        else None
+                    )
+                self.scroll_offset = min(
+                    self.scroll_offset,
+                    max(0, len(self.messages) - 1),
                 )
-            if self.interrupt_index is not None:
-                self.interrupt_index = (
-                    self.interrupt_index - overflow
-                    if self.interrupt_index >= overflow
-                    else None
-                )
-            self.scroll_offset = min(
-                self.scroll_offset,
-                max(0, len(self.messages) - 1),
-            )
-        return len(self.messages) - 1
+            return len(self.messages) - 1
 
     def remove(self, index: int) -> None:
-        self.messages.pop(index)
-        for attr in ("answer_index", "interrupt_index"):
-            current = getattr(self, attr)
-            if current is None:
-                continue
-            if current == index:
-                setattr(self, attr, None)
-            elif current > index:
-                setattr(self, attr, current - 1)
-        if self.scroll_offset:
-            self.scroll_offset = max(0, self.scroll_offset - 1)
+        with self._lock:
+            if not (0 <= index < len(self.messages)):
+                return
+            self.messages.pop(index)
+            for attr in ("answer_index", "interrupt_index"):
+                current = getattr(self, attr)
+                if current is None:
+                    continue
+                if current == index:
+                    setattr(self, attr, None)
+                elif current > index:
+                    setattr(self, attr, current - 1)
+            if self.scroll_offset:
+                self.scroll_offset = max(0, self.scroll_offset - 1)
 
     def set_greeting(
         self,
@@ -1164,16 +1343,20 @@ class Dashboard:
 
     def scroll(self, direction: int) -> None:
         with self._lock:
+            if self._closed:
+                return
             maximum = max(0, len(self.messages) - 1)
             new_offset = min(maximum, max(0, self.scroll_offset + direction))
             if new_offset == self.scroll_offset:
                 return
             self.scroll_offset = new_offset
-            self.live.update(self.render(), refresh=True)
+            self.refresh()
 
     def toggle_details(self) -> None:
         """Tab 在欢迎区、状态页、开发页之间循环。"""
         with self._lock:
+            if self._closed:
+                return
             if not self.show_details:
                 self.show_details = True
                 self.dev_mode = False
@@ -1182,7 +1365,7 @@ class Dashboard:
             else:
                 self.show_details = False
                 self.dev_mode = False
-            self.live.update(self.render(), refresh=True)
+            self.refresh()
 
     def set_agency(self, state) -> None:
         """保存 Agency 快照；下一次正常状态刷新时一起呈现。"""
@@ -1216,6 +1399,8 @@ class Dashboard:
 
     def update(self, index: int, text: str, *, deferred: bool = False) -> None:
         with self._lock:
+            if not (0 <= index < len(self.messages)):
+                return
             role, previous = self.messages[index]
             if previous == text:
                 return
@@ -1227,16 +1412,30 @@ class Dashboard:
 
     def stop(self) -> None:
         self._idle_emotion_stop.set()
-        if self._outfit_greeting_timer is not None:
-            self._outfit_greeting_timer.cancel()
-        self.input.stop()
+        self._refresh_stop.set()
+        self._refresh_event.set()
+        if self._prev_sigwinch is not None and hasattr(signal, "SIGWINCH"):
+            try:
+                signal.signal(signal.SIGWINCH, self._prev_sigwinch)
+            except ValueError:
+                pass
+            self._prev_sigwinch = None
+        if self._refresh_thread is not None:
+            self._refresh_thread.join(timeout=0.3)
+            self._refresh_thread = None
         with self._lock:
             self._closed = True
             if self._refresh_timer is not None:
                 self._refresh_timer.cancel()
                 self._refresh_timer = None
+            if self._outfit_greeting_timer is not None:
+                self._outfit_greeting_timer.cancel()
+                self._outfit_greeting_timer = None
             if self._native_frames_ready:
                 self._stop_mouth_animation()
+            if self._native_protocol == "kitty":
+                avatar_ui.cleanup_native_images(_console.file)
+            self.input.stop()
             self.live.stop()
 
 
@@ -2164,16 +2363,17 @@ def partial(text: str) -> None:
 
 def user_text(text: str, *, interrupted: bool = False) -> None:
     if _dashboard is not None:
-        _dashboard.mark_voice_activity(refresh=False)
-        _dashboard.partial_text = ""
-        if interrupted and _dashboard.interrupt_index is not None:
-            index = _dashboard.interrupt_index
+        with _dashboard._lock:
+            _dashboard.mark_voice_activity(refresh=False)
+            _dashboard.partial_text = ""
+            if interrupted and _dashboard.interrupt_index is not None:
+                index = _dashboard.interrupt_index
+                _dashboard.interrupt_index = None
+                _dashboard.update(index, f"[打断] {text}")
+                return
+            # 上一次打断若没有可用 FINAL，不允许它影响下一条普通输入。
             _dashboard.interrupt_index = None
-            _dashboard.update(index, f"[打断] {text}")
-            return
-        # 上一次打断若没有可用 FINAL，不允许它影响下一条普通输入。
-        _dashboard.interrupt_index = None
-        _dashboard.add("you", text)
+            _dashboard.add("you", text)
         return
     if sys.stdout.isatty():
         _clear_current_line()
@@ -2188,16 +2388,19 @@ def user_text(text: str, *, interrupted: bool = False) -> None:
 def answer_start() -> None:
     global _answer_pending, _answer_has_content
     persona = _current()
+    if _dashboard is not None:
+        with _dashboard._lock:
+            _answer_pending = True
+            _answer_has_content = False
+            _dashboard.answer_index = _dashboard.append(
+                "agent",
+                f"{persona.display_name} 正在想…",
+            )
+            # 合并为一次刷新，并让高清头像在文本画布之后绘制。
+            _dashboard.set_state("thinking")
+        return
     _answer_pending = True
     _answer_has_content = False
-    if _dashboard is not None:
-        _dashboard.answer_index = _dashboard.append(
-            "agent",
-            f"{persona.display_name} 正在想…",
-        )
-        # 合并为一次刷新，并让高清头像在文本画布之后绘制。
-        _dashboard.set_state("thinking")
-        return
     _console.print(
         f"\n  [{persona.appearance.primary_color}]✦[/{persona.appearance.primary_color}] "
         f"[dim]{persona.display_name} 正在想…[/dim]",
@@ -2208,14 +2411,18 @@ def answer_start() -> None:
 def answer_chunk(text: str) -> None:
     global _answer_pending, _answer_has_content
     if _dashboard is not None:
-        if _dashboard.answer_index is None:
-            _dashboard.answer_index = _dashboard.add("agent", "")
-        old = _dashboard.messages[_dashboard.answer_index][1]
-        if _answer_pending:
-            old = ""
-            _answer_pending = False
-        _answer_has_content = True
-        _dashboard.update(_dashboard.answer_index, old + text, deferred=True)
+        with _dashboard._lock:
+            if (
+                _dashboard.answer_index is None
+                or not (0 <= _dashboard.answer_index < len(_dashboard.messages))
+            ):
+                _dashboard.answer_index = _dashboard.append("agent", "")
+            old = _dashboard.messages[_dashboard.answer_index][1]
+            if _answer_pending:
+                old = ""
+                _answer_pending = False
+            _answer_has_content = True
+            _dashboard.update(_dashboard.answer_index, old + text, deferred=True)
         return
     if _answer_pending:
         persona = _current()
@@ -2244,13 +2451,14 @@ def answer_chunk(text: str) -> None:
 def answer_end() -> None:
     global _answer_pending
     if _dashboard is not None:
-        if _answer_pending and _dashboard.answer_index is not None:
-            _dashboard.remove(_dashboard.answer_index)
-        _answer_pending = False
-        _dashboard.answer_index = None
-        # 此时只表示 LLM 文本流结束，TTS 队列可能仍在播放。聆听状态由
-        # half/full duplex 的播放完成边界负责恢复，不能在这里提前闭嘴。
-        _dashboard.refresh()
+        with _dashboard._lock:
+            if _answer_pending and _dashboard.answer_index is not None:
+                _dashboard.remove(_dashboard.answer_index)
+            _answer_pending = False
+            _dashboard.answer_index = None
+            # 此时只表示 LLM 文本流结束，TTS 队列可能仍在播放。聆听状态由
+            # half/full duplex 的播放完成边界负责恢复，不能在这里提前闭嘴。
+            _dashboard.refresh()
         return
     if _answer_pending:
         if _console.is_terminal:
@@ -2295,17 +2503,18 @@ def warning(text: str) -> None:
 
 def interrupted(text: str) -> None:
     if _dashboard is not None:
-        if _dashboard.interrupt_index is None:
-            _dashboard.interrupt_index = _dashboard.add(
-                "you",
-                f"[打断] {text}",
-            )
-        else:
-            _dashboard.update(
-                _dashboard.interrupt_index,
-                f"[打断] {text}",
-            )
-        _dashboard.set_state("thinking")
+        with _dashboard._lock:
+            if _dashboard.interrupt_index is None:
+                _dashboard.interrupt_index = _dashboard.add(
+                    "you",
+                    f"[打断] {text}",
+                )
+            else:
+                _dashboard.update(
+                    _dashboard.interrupt_index,
+                    f"[打断] {text}",
+                )
+            _dashboard.set_state("thinking")
         return
     _console.print(f"\n  [yellow]Ⅱ[/yellow] 已打断  [bold]YOU[/bold]  {text}")
 

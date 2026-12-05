@@ -220,6 +220,7 @@ class ReflectionWorker:
                 for index, turn in enumerate(turns, 1)
             ),
             voice_indexed=tuple(all_indexed),
+            memory_allowed=all(turn.memory_allowed for turn in turns),
         )
 
     def _run(self) -> None:
@@ -398,12 +399,18 @@ class ReflectionWorker:
 
     def stop(self) -> None:
         self._stop.set()
-        try:
-            self.queue.put_nowait(_STOP)
-        except queue.Full:
-            pass
+        for _ in range(2):
+            try:
+                self.queue.put_nowait(_STOP)
+                break
+            except queue.Full:
+                try:
+                    self.queue.get_nowait()
+                    self.queue.task_done()
+                except queue.Empty:
+                    break
         if self._thread is not None:
-            self._thread.join(timeout=0.2)
+            self._thread.join(timeout=0.5)
 
 
 _service: ReflectionWorker | None = None

@@ -149,3 +149,80 @@ enum Resampler {
         return Data(bytes: src, count: Int(resampled.frameLength) * bytesPerFrame)
     }
 }
+
+/// 持久化流式重采样器：跨 chunk 复用同一个 AVAudioConverter，保留多相滤波器状态，
+/// 避免每帧新建 converter + `.endOfStream` 导致的边界爆音、截断与堆分配。
+@available(macOS 13.0, *)
+final class StreamingResampler {
+    let sourceFormat: AVAudioFormat
+    let targetFormat: AVAudioFormat
+    private let converter: AVAudioConverter?
+    private let isPassthrough: Bool
+
+    init(from sourceFormat: AVAudioFormat, to targetFormat: AVAudioFormat) throws {
+        self.sourceFormat = sourceFormat
+        self.targetFormat = targetFormat
+        if sourceFormat.sampleRate == targetFormat.sampleRate
+            && sourceFormat.commonFormat == targetFormat.commonFormat
+            && sourceFormat.channelCount == targetFormat.channelCount
+            && sourceFormat.isInterleaved == targetFormat.isInterleaved {
+            self.isPassthrough = true
+            self.converter = nil
+        } else {
+            guard let conv = AVAudioConverter(from: sourceFormat, to: targetFormat) else {
+                throw ResamplerError.converterCreationFailed
+            }
+            self.isPassthrough = false
+            self.converter = conv
+        }
+    }
+
+    func reset() {
+        converter?.reset()
+    }
+
+    func convert(_ source: AVAudioPCMBuffer) throws -> AVAudioPCMBuffer {
+        if isPassthrough {
+            guard let out = AVAudioPCMBuffer(
+                pcmFormat: targetFormat,
+                frameCapacity: source.frameLength
+            ) else {
+                throw ResamplerError.converterCreationFailed
+            }
+            out.frameLength = source.frameLength
+            let srcList = source.audioBufferList.pointee
+            let dstList = out.audioBufferList.pointee
+            if let src = srcList.mBuffers.mData, let dst = dstList.mBuffers.mData {
+                let bytesPerFrame = Int(source.format.streamDescription.pointee.mBytesPerFrame)
+                memcpy(dst, src, Int(source.frameLength) * bytesPerFrame)
+            }
+            return out
+        }
+
+        guard let converter = self.converter else {
+            throw ResamplerError.converterCreationFailed
+        }
+        let ratio = targetFormat.sampleRate / sourceFormat.sampleRate
+        let capacity = AVAudioFrameCount(ceil(Double(source.frameLength) * ratio) + 256)
+        guard let out = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: capacity) else {
+            throw ResamplerError.converterCreationFailed
+        }
+
+        var supplied = false
+        var nsError: NSError?
+        // 使用 .noDataNow 而非 .endOfStream，保留跨帧重采样滤波器状态，消除切块咔哒声。
+        converter.convert(to: out, error: &nsError) { _, statusOut in
+            if supplied {
+                statusOut.pointee = .noDataNow
+                return nil
+            }
+            supplied = true
+            statusOut.pointee = .haveData
+            return source
+        }
+        if let nsError = nsError {
+            throw ResamplerError.conversionFailed(OSStatus(nsError.code))
+        }
+        return out
+    }
+}

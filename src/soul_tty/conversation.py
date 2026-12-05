@@ -33,6 +33,8 @@ _response_policy_provider: Callable[[str], object] | None = None
 # 当前模式是否允许把完成轮次送入长期 Memory。由 UI 换装时原子切换；
 # 每轮回答开始时取快照，避免回答途中切换模式造成隐私竞态。
 _memory_persistence_allowed = True
+# 用户活跃通知（例如 EmotionService.user_activity），防止对话进行中情绪误衰减。
+_user_activity_provider: Callable[[], None] | None = None
 
 _SECRET_ATMOSPHERE_INSTRUCTION = (
     "[Secret Mode Response Policy]\n"
@@ -67,6 +69,23 @@ def set_voice_submit_provider(
     """cli.py 在 VoiceStateService 启动后调用；None 表示关闭声音感知。"""
     global _voice_submit_provider
     _voice_submit_provider = provider
+
+
+def set_user_activity_provider(
+    provider: Callable[[], None] | None,
+) -> None:
+    """注册用户活跃钩子（如 EmotionService.user_activity）。"""
+    global _user_activity_provider
+    _user_activity_provider = provider
+
+
+def _notify_user_activity() -> None:
+    reflection.user_activity()
+    if _user_activity_provider is not None:
+        try:
+            _user_activity_provider()
+        except Exception:
+            pass
 
 
 def set_response_policy_provider(
@@ -403,7 +422,7 @@ def _print_answer(
         terminal.answer_end()
     if chat.last_stop_reason == "repetition":
         terminal.notice("检测到模型重复生成，已自动截断")
-    if speech_buffer is not None:
+    if speech_buffer is not None and (cancel is None or not cancel.is_set()):
         for segment in speech_buffer.flush():
             queue_speech(segment)
     return "".join(parts).strip()
@@ -418,21 +437,28 @@ def _answer_impl(
     on_speech_queued: Callable[[str], None] | None = None,
 ) -> str:
     cancel = cancel or threading.Event()
+    _notify_user_activity()
     memory_allowed = _memory_persistence_allowed
     policy_started_at = time.perf_counter()
-    decision = _current_response_decision(text)
-    response_instruction = getattr(decision, "instruction", "") if decision else ""
-    mode = getattr(getattr(decision, "mode", None), "value", "answer")
     if not memory_allowed:
-        # 秘密模式有自己的叙事节奏：不能被通用 Agency 压成十八字短回复、
-        # 随机沉默或突然转题。制止词仍交给秘密人格与本轮策略立即收住。
+        # 秘密模式有自己的叙事节奏：既不能被通用 Agency 压成短回复/沉默/转题，
+        # 也不应提前调用 policy 消耗或污染 AgencyState（如弹出 unresolved_thoughts）。
+        decision = None
         mode = "answer"
         response_instruction = _SECRET_ATMOSPHERE_INSTRUCTION
+    else:
+        decision = _current_response_decision(text)
+        response_instruction = getattr(decision, "instruction", "") if decision else ""
+        mode = getattr(getattr(decision, "mode", None), "value", "answer")
     observability.event(
         "agency.policy.decision",
         duration_ms=observability.elapsed_ms(policy_started_at),
         mode=mode,
-        reason=getattr(decision, "reason", "disabled") if decision else "disabled",
+        reason=(
+            "private_mode"
+            if not memory_allowed
+            else (getattr(decision, "reason", "disabled") if decision else "disabled")
+        ),
     )
     if mode == "silence":
         chat.record_silence(text, private=not memory_allowed)
@@ -442,8 +468,9 @@ def _answer_impl(
     # Provider 未注册时（emotion 关闭）回退到 config.MLX_TTS_INSTRUCT。
     instruct = _current_tts_instruct(private=not memory_allowed)
     # 本轮检索到的相关记忆；临时插入，不进 system prompt / 不进 history。
+    # 私密模式跳过记忆召回，避免更新最近召回状态或混入普通记忆。
     recall_started_at = time.perf_counter()
-    recall = _current_recall(text)
+    recall = _current_recall(text) if memory_allowed else ""
     observability.event(
         "memory.recall.complete",
         duration_ms=observability.elapsed_ms(recall_started_at),
@@ -456,6 +483,9 @@ def _answer_impl(
         with tts.StreamingSpeaker(
             cancel, terminal.audio_level, instruct=instruct
         ) as speaker:
+            active_state = _current_answer_state()
+            if active_state is not None and active_state.cancel is cancel:
+                active_state.add_abort_callback(speaker.abort)
             answer = _print_answer(
                 chat, text, speaker, cancel, on_token, recall=recall,
                 response_instruction=response_instruction,
@@ -847,10 +877,11 @@ def _run_duplex_mic(chat: llm.Chat) -> None:
         mode="full_duplex",
     )
 
-    if config.AUDIO_IO_BACKEND == "macos_voice":
-        assert audio_io is not None  # cli.py 必须提前注入
+    if audio_io is not None:
+        # 无论 macos_voice 还是 portaudio，都通过 AudioIO 的 fanout 线程把帧
+        # 送入 DuplexListener：既避免重复打开第二个 PortAudio 输入流与 Mic._q
+        # 内存泄漏，又避免在 PortAudio 实时音频回调线程直接跑 Paraformer ONNX 推理。
         audio_io.add_capture_listener(listener.on_frame)
-        # macos_voice:AudioIO 接管采集,Mic 没有 pause/resume 的概念
         audio_io_holder: list = [audio_io]
         mic_for_answer: object = None  # type: ignore[assignment]
     else:
@@ -899,7 +930,7 @@ def _run_duplex_mic(chat: llm.Chat) -> None:
                 if should_interrupt:
                     answer_state = _current_answer_state()
                     if answer_state is not None and not answer_state.cancel.is_set():
-                        answer_state.cancel.set()
+                        answer_state.trigger_cancel()
                         observability.event(
                             "interrupt.confirmed",
                             partial_chars=len(event.text),
@@ -997,7 +1028,7 @@ def _run_duplex_mic(chat: llm.Chat) -> None:
                     # partial 阶段没来得及打断,但最终仍需要 cancel
                     answer_state = _current_answer_state()
                     if answer_state is not None and not answer_state.cancel.is_set():
-                        answer_state.cancel.set()
+                        answer_state.trigger_cancel()
                         terminal.interrupted(cleaned)
                         if audio_io is not None:
                             try:
@@ -1033,15 +1064,14 @@ def _run_duplex_mic(chat: llm.Chat) -> None:
         # 关停当前 answer
         answer_state = _current_answer_state()
         if answer_state is not None:
-            answer_state.cancel.set()
+            answer_state.trigger_cancel()
         _wait_answer_done(timeout_s=1.0)
         # 关停采集
-        if config.AUDIO_IO_BACKEND == "macos_voice":
-            io = audio_io_holder[0] if audio_io_holder else None
-            if io is not None:
-                _safe_cleanup(
-                    lambda: io.remove_capture_listener(listener.on_frame),
-                )
+        if audio_io_holder:
+            io = audio_io_holder[0]
+            _safe_cleanup(
+                lambda: io.remove_capture_listener(listener.on_frame),
+            )
         else:
             mic = mic_for_answer
             if mic is not None:
@@ -1076,12 +1106,33 @@ def _safe_cleanup(*callables) -> None:
 
 
 class _AnswerState:
-    """当前在跑的 answer 状态:cancel 事件 + 完成事件 + 错误。"""
+    """当前在跑的 answer 状态:cancel 事件 + 完成事件 + 错误 + 立即中止钩子。"""
 
     def __init__(self) -> None:
         self.cancel = threading.Event()
         self.done = threading.Event()
         self.error: BaseException | None = None
+        self._abort_lock = threading.Lock()
+        self._abort_callbacks: list[Callable[[], None]] = []
+
+    def add_abort_callback(self, callback: Callable[[], None]) -> None:
+        with self._abort_lock:
+            self._abort_callbacks.append(callback)
+        if self.cancel.is_set():
+            try:
+                callback()
+            except Exception:
+                pass
+
+    def trigger_cancel(self) -> None:
+        self.cancel.set()
+        with self._abort_lock:
+            callbacks = list(self._abort_callbacks)
+        for callback in callbacks:
+            try:
+                callback()
+            except Exception:
+                pass
 
 
 _active_answer_state: _AnswerState | None = None
@@ -1122,6 +1173,9 @@ def _spawn_answer(
       (保证扬声器真正播完前,``agent_text`` 仍用于回声判定)
     """
     state = _AnswerState()
+    abort_chat = getattr(chat, "abort_active", None)
+    if callable(abort_chat):
+        state.add_abort_callback(abort_chat)
     effective_turn_id = turn_id or observability.new_turn_id()
     with _active_answer_lock:
         global _active_answer_state
@@ -1153,7 +1207,8 @@ def _spawn_answer(
                     "双工回答线程失败",
                 )
             finally:
-                # commit 07+ fix:等到扬声器真正播完再 agent_end
+                # commit 07+ fix:等到扬声器真正播完再 agent_end（MacOSVoiceIO
+                # 在空闲未播音时 wait_playback_drained 会立即返回 True，不会卡死）
                 if audio_io is not None and not state.cancel.is_set():
                     drain_started_at = time.perf_counter()
                     try:
@@ -1168,15 +1223,17 @@ def _spawn_answer(
                             "audio.playback_drain.error",
                             "等待播放队列排空失败",
                         )
-                if floor is not None:
-                    floor.agent_end()
                 restore_listening = False
+                is_current = False
                 with _active_answer_lock:
                     global _active_answer_state
-                    # 只清掉自己;防止被新 answer 覆盖后误清
+                    # 只清掉自己;防止被新 answer 覆盖后误清或踩坏新轮次的 Floor 状态
                     if _active_answer_state is state:
                         _active_answer_state = None
+                        is_current = True
                         restore_listening = not state.cancel.is_set()
+                if floor is not None and is_current:
+                    floor.agent_end()
                 # full-duplex 没有外层 finally 帮它恢复 UI；必须等真正播放
                 # 排空后再切回聆听。被打断或已被新回答替代时绝不能抢状态。
                 try:

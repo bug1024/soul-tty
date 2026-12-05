@@ -30,11 +30,13 @@ final class Helper {
     let lock = NSLock()
     let socketWriteLock = NSLock()
 
-    // capture queue + writer thread(修复:audio callback 不应直接写 socket)
+    // capture queue + writer thread(使用 NSCondition 事件驱动，0 空唤醒，无 usleep 抖动)
     private let captureQueue: DispatchQueue
     private let captureQueueMax = 8
     private var captureBuffer: [Data] = []
-    private let captureBufferLock = NSLock()
+    private var captureHead = 0
+    private var shuttingDown = false
+    private let captureCondition = NSCondition()
 
     init(socketPath: String) {
         self.socketPath = socketPath
@@ -55,8 +57,16 @@ final class Helper {
 
         var addr = sockaddr_un()
         addr.sun_family = sa_family_t(AF_UNIX)
-        let pathBytes = Array(socketPath.utf8) + [UInt8](repeating: 0,
-            count: MemoryLayout<sockaddr_un>.size - 2 - socketPath.utf8.count)
+        let maxSunPath = MemoryLayout.size(ofValue: addr.sun_path)
+        let utf8Bytes = Array(socketPath.utf8)
+        guard utf8Bytes.count < maxSunPath else {
+            throw NSError(
+                domain: NSPOSIXErrorDomain,
+                code: Int(ENAMETOOLONG),
+                userInfo: [NSLocalizedDescriptionKey: "socket path too long: \(socketPath)"]
+            )
+        }
+        let pathBytes = utf8Bytes + [UInt8](repeating: 0, count: maxSunPath - utf8Bytes.count)
         withUnsafeMutableBytes(of: &addr.sun_path) { dst in
             pathBytes.withUnsafeBytes { src in
                 dst.copyBytes(from: UnsafeRawBufferPointer(start: src.baseAddress,
@@ -85,53 +95,80 @@ final class Helper {
         }
 
         // 阻塞消息循环。STOP / EOF → 退出。
-        try messageLoop()
-
-        // 清理
-        if let engine = self.engine {
-            engine.stop()
+        defer {
+            if let engine = self.engine {
+                engine.stop()
+            }
+            captureCondition.lock()
+            shuttingDown = true
+            captureCondition.broadcast()
+            captureCondition.unlock()
+            if clientFd >= 0 {
+                close(clientFd)
+                clientFd = -1
+            }
+            if listenFd >= 0 {
+                close(listenFd)
+                listenFd = -1
+            }
+            try? fm.removeItem(atPath: socketPath)
+            fputs("[macos-voice-io] shutdown complete\n", stderr)
         }
-        close(clientFd)
-        close(listenFd)
-        try? fm.removeItem(atPath: socketPath)
-        fputs("[macos-voice-io] shutdown complete\n", stderr)
+        try messageLoop()
     }
 
     // MARK: - Capture writer thread
 
-    /// writer 线程:从 bounded buffer 拉 PCM 并通过 blocking write 写入 socket。
-    /// 确保每条消息完整发送,不会破坏协议 framing。
+    private func writeAllLocked(_ data: Data) -> Bool {
+        let fd = clientFd
+        guard fd >= 0 else { return false }
+        var sent = 0
+        while sent < data.count {
+            let n = data.withUnsafeBytes { raw -> Int in
+                guard let base = raw.baseAddress else { return -1 }
+                return send(fd, base.advanced(by: sent), data.count - sent, 0)
+            }
+            if n < 0 {
+                if errno == EINTR { continue }
+                return false
+            }
+            if n == 0 {
+                return false
+            }
+            sent += n
+        }
+        return true
+    }
+
+    /// writer 线程:事件驱动等待 bounded buffer 并通过 blocking write 写入 socket。
     private func captureWriterLoop() {
         while true {
-            let pcm: Data
-            captureBufferLock.lock()
-            if captureBuffer.isEmpty {
-                captureBufferLock.unlock()
-                // 空队列:稍等再试
-                usleep(5_000) // 5ms
-                continue
+            captureCondition.lock()
+            while captureHead >= captureBuffer.count && !shuttingDown {
+                captureCondition.wait()
             }
-            pcm = captureBuffer.removeFirst()
-            captureBufferLock.unlock()
+            if shuttingDown {
+                captureCondition.unlock()
+                return
+            }
+            let pcm = captureBuffer[captureHead]
+            captureHead += 1
+            if captureHead >= captureBuffer.count {
+                captureBuffer.removeAll(keepingCapacity: true)
+                captureHead = 0
+            } else if captureHead >= 8 {
+                captureBuffer.removeFirst(captureHead)
+                captureHead = 0
+            }
+            captureCondition.unlock()
 
-            // blocking writeAll(串行化:所有 socket 写走同一把锁)
             socketWriteLock.lock()
-            var sent = 0
-            let data = pcm
-            while sent < data.count {
-                let n = data.withUnsafeBytes { raw -> Int in
-                    guard let base = raw.baseAddress else { return 0 }
-                    return send(clientFd, base.advanced(by: sent), data.count - sent, 0)
-                }
-                if n < 0 {
-                    if errno == EINTR { continue }
-                    socketWriteLock.unlock()
-                    fputs("[macos-voice-io] capture writer write error: \(String(cString: strerror(errno)))\n", stderr)
-                    return
-                }
-                sent += n
-            }
+            let ok = writeAllLocked(pcm)
             socketWriteLock.unlock()
+            if !ok {
+                fputs("[macos-voice-io] capture writer write error: \(String(cString: strerror(errno)))\n", stderr)
+                return
+            }
             lock.lock()
             stats.captureFrames += 1
             lock.unlock()
@@ -164,9 +201,13 @@ final class Helper {
                 return
             case .ping:
                 socketWriteLock.lock()
-                try Message(type: .pong, payload: Data()).write(to: clientFd)
-                socketWriteLock.unlock()
+                do {
+                    defer { socketWriteLock.unlock() }
+                    try Message(type: .pong, payload: Data()).write(to: clientFd)
+                }
+                lock.lock()
                 stats.pingCount += 1
+                lock.unlock()
             case .playbackPCM:
                 try handlePlayback(msg.payload)
             case .playbackFlush:
@@ -189,9 +230,9 @@ final class Helper {
         try eng.installCaptureTap { [weak self] pcm, sr in
             self?.enqueueCapture(pcm: pcm, sampleRate: sr)
         }
-        // 注册 playback drained 回调:Swift 扬声器播完时通知 Python
-        eng.onPlaybackDrained = { [weak self] in
-            self?.sendPlaybackDrained()
+        // 注册 playback drained 回调:携带已调度计数，防止 Python 端被迟到事件误清 playback_active
+        eng.onPlaybackDrained = { [weak self] count in
+            self?.sendPlaybackDrained(count: count)
         }
         try eng.start()
         self.engine = eng
@@ -200,11 +241,12 @@ final class Helper {
         let checkStartup = { [weak self] in
             guard let self = self, let eng = self.engine else { return }
             if eng.isStartupSilent {
+                let peak = eng.currentStartupPeak
                 fputs("[macos-voice-io] FATAL: microphone capture is silent "
-                      + "(peak=\(eng.startupPeak) after 30 frames)\n", stderr)
+                      + "(peak=\(peak) after 30 frames)\n", stderr)
                 // 用 error 消息通知 Python,不自己 exit(让 Python 做决策)
                 try? self.sendError("microphone_capture_silent: "
-                    + "启动后前 30 帧 peak=\(eng.startupPeak),怀疑麦克风静音/权限/设备占用")
+                    + "启动后前 30 帧 peak=\(peak),怀疑麦克风静音/权限/设备占用")
             }
         }
         // 延迟 1.5 秒检查(30 帧 @ 30ms ≈ 1s,加 0.5 余量)
@@ -228,18 +270,24 @@ final class Helper {
 
         let encoded = Message(type: .capturePCM, payload: payload).encode()
 
-        captureBufferLock.lock()
-        if captureBuffer.count < captureQueueMax {
+        captureCondition.lock()
+        let queuedCount = captureBuffer.count - captureHead
+        if queuedCount < captureQueueMax {
             captureBuffer.append(encoded)
         } else {
             // 队列满:丢最旧
-            captureBuffer.removeFirst()
+            captureHead += 1
             captureBuffer.append(encoded)
+            if captureHead >= 8 {
+                captureBuffer.removeFirst(captureHead)
+                captureHead = 0
+            }
             lock.lock()
             stats.droppedCaptureFrames += 1
             lock.unlock()
         }
-        captureBufferLock.unlock()
+        captureCondition.signal()
+        captureCondition.unlock()
     }
 
     func handlePlayback(_ payload: Data) throws {
@@ -274,17 +322,17 @@ final class Helper {
     func sendError(_ text: String) throws {
         let msg = Message(type: .error, payload: Data(text.utf8))
         socketWriteLock.lock()
+        defer { socketWriteLock.unlock() }
         try msg.write(to: clientFd)
-        socketWriteLock.unlock()
     }
 
-    func sendPlaybackDrained() {
-        let msg = Message(type: .playbackDrained, payload: Data()).encode()
+    func sendPlaybackDrained(count: UInt32) {
+        var payload = Data(capacity: 4)
+        var beCount = count.bigEndian
+        withUnsafeBytes(of: &beCount) { payload.append(contentsOf: $0) }
+        let msg = Message(type: .playbackDrained, payload: payload).encode()
         socketWriteLock.lock()
-        let _ = msg.withUnsafeBytes { raw -> Int in
-            guard let base = raw.baseAddress else { return 0 }
-            return send(clientFd, base, msg.count, 0)
-        }
+        let _ = writeAllLocked(msg)
         socketWriteLock.unlock()
     }
 }
@@ -315,6 +363,8 @@ func throwHelperErr(_ op: String) throws -> Never {
 
 @available(macOS 13.0, *)
 func main() throws {
+    // 忽略 SIGPIPE，避免客户端意外断开时直接杀进程而跳过引擎停止与 socket 清理。
+    signal(SIGPIPE, SIG_IGN)
     let path = ProcessInfo.processInfo.environment["SOUL_TTY_AUDIO_SOCK"]
         ?? "/tmp/soul-tty-audio.sock"
     let helper = Helper(socketPath: path)

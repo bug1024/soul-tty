@@ -59,13 +59,16 @@ _FRAME_BYTES = 960
 
 
 def _default_helper_path() -> Path:
-    """Swift helper 可执行路径。"""
+    """Swift helper 可执行路径（优先 release 构建，回退 debug 构建）。"""
     env = os.environ.get("SOUL_TTY_MACOS_HELPER")
     if env:
         return Path(env)
-    # 默认:仓库根/native/macos_voice_io/.build/debug/macos-voice-io
     repo_root = Path(__file__).resolve().parents[4]
-    return repo_root / "native" / "macos_voice_io" / ".build" / "debug" / "macos-voice-io"
+    build_dir = repo_root / "native" / "macos_voice_io" / ".build"
+    release_bin = build_dir / "release" / "macos-voice-io"
+    if release_bin.is_file():
+        return release_bin
+    return build_dir / "debug" / "macos-voice-io"
 
 
 def _default_socket_path() -> str:
@@ -127,20 +130,24 @@ class MacOSVoiceIO(AudioIO):
         self._socket: Optional[socket.socket] = None
         self._capture_listeners: list[CaptureListener] = []
         self._listener_lock = threading.Lock()
-        self._capture_queue: "queue.Queue[tuple[bytes, int]]" = queue.Queue()
+        self._capture_queue: "queue.Queue[tuple[bytes, int]]" = queue.Queue(maxsize=256)
         self._capture_thread: Optional[threading.Thread] = None
         self._reader_thread: Optional[threading.Thread] = None
+        self._stderr_thread: Optional[threading.Thread] = None
         self._capture_stop = threading.Event()
         self._started = False
         self._send_lock = threading.Lock()  # socket.send 不是 atomic
 
         # 固定 30ms framer:累计 buffer,切 960-byte 帧
         self._frame_buffer = bytearray()
-        self._frame_buffer_lock = threading.Lock()
 
         # 播放生命周期(commit 07+ fix):PLAYBACK_FLUSH / PLAYBACK_DRAINED
+        # 空闲态视为已排空，避免无音频轮次 wait_playback_drained 假死 15s。
+        self._playback_lock = threading.Lock()
+        self._playback_writes_since_flush = 0
         self._playback_active = threading.Event()
         self._playback_drained = threading.Event()
+        self._playback_drained.set()
 
     # ── AudioIO protocol ───────────────────────────────────────────
 
@@ -150,11 +157,12 @@ class MacOSVoiceIO(AudioIO):
         self._capture_stop.clear()
 
         # 1) 如果调用方没启 helper,自己启。
+        spawned_helper = False
         if self._helper_process is None:
             if not self._helper_path.exists():
                 raise FileNotFoundError(
                     f"macos-voice-io helper not found at {self._helper_path}。"
-                    "先用 `cd native/macos_voice_io && swift build` 编译。"
+                    "先用 `cd native/macos_voice_io && swift build -c release` 编译。"
                 )
             env = os.environ.copy()
             env["SOUL_TTY_AUDIO_SOCK"] = self._socket_path
@@ -164,6 +172,7 @@ class MacOSVoiceIO(AudioIO):
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.PIPE,
             )
+            spawned_helper = True
             # 持续把 helper stderr 转发到我们的 stderr;否则 PIPE buffer
             # 满后 helper 会阻塞。需要时把行加上 [helper] 前缀方便辨认。
             self._stderr_thread = threading.Thread(
@@ -173,15 +182,25 @@ class MacOSVoiceIO(AudioIO):
             )
             self._stderr_thread.start()
 
-        # 2) 等 socket 文件出现 + connect。helper 启动要几十 ms。
-        self._connect_with_retry(timeout_s=5.0)
+        try:
+            # 2) 等 socket 文件出现 + connect。helper 启动要几十 ms。
+            self._connect_with_retry(timeout_s=5.0)
 
-        # 3) 发 START,helper 才创建 AVAudioEngine + tap。
-        self._send(_START, b"")
+            # 3) 发 START,helper 才创建 AVAudioEngine + tap。
+            self._send(_START, b"")
 
-        # 4) 启动健康检查:等 capture 帧到达,检测是否非静音。
-        # 这是一个最佳努力诊断,不阻塞启动流程(失败只打日志,不抛异常)。
-        self._check_capture_health(timeout_s=2.0, min_frames=5, min_peak=100)
+            # 4) 启动健康检查:检查 helper 存活与 socket 状态。
+            self._check_capture_health(timeout_s=2.0, min_frames=5, min_peak=100)
+        except Exception:
+            if self._socket is not None:
+                try:
+                    self._socket.close()
+                except Exception:
+                    pass
+                self._socket = None
+            if spawned_helper and self._helper_process is not None:
+                self._terminate_helper()
+            raise
 
         # 5) capture reader 从 socket 拉消息,固定 30ms 帧扇出。
         self._reader_thread = threading.Thread(
@@ -198,10 +217,27 @@ class MacOSVoiceIO(AudioIO):
         self._capture_thread.start()
         self._started = True
 
+    def _terminate_helper(self) -> None:
+        proc = self._helper_process
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=2.0)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+        self._helper_process = None
+
     def stop(self) -> None:
         if not self._started:
             return
+        self._started = False
         self._capture_stop.set()
+        with self._playback_lock:
+            self._playback_active.clear()
+            self._playback_drained.set()
         # 优雅关:helper 收 STOP 后 exit()。先关 socket 防止 read 卡死。
         try:
             if self._socket is not None:
@@ -227,17 +263,10 @@ class MacOSVoiceIO(AudioIO):
         self._capture_thread = None
 
         # 收 helper process;它应已优雅退出,这里再杀一下保险。
-        proc = self._helper_process
-        if proc is not None and proc.poll() is None:
-            try:
-                proc.terminate()
-                proc.wait(timeout=2.0)
-            except Exception:
-                try:
-                    proc.kill()
-                except Exception:
-                    pass
-        self._helper_process = None
+        self._terminate_helper()
+        if self._stderr_thread is not None:
+            self._stderr_thread.join(timeout=0.5)
+            self._stderr_thread = None
 
     def _pump_helper_stderr(self) -> None:
         """持续排空 helper stderr，避免 PIPE 堵塞。
@@ -281,8 +310,10 @@ class MacOSVoiceIO(AudioIO):
         """
         if not pcm:
             return
-        self._playback_active.set()
-        self._playback_drained.clear()
+        with self._playback_lock:
+            self._playback_writes_since_flush += 1
+            self._playback_active.set()
+            self._playback_drained.clear()
         payload = struct.pack(">I", sample_rate) + pcm
         self._send(_PLAYBACK_PCM, payload)
 
@@ -291,15 +322,19 @@ class MacOSVoiceIO(AudioIO):
 
         打断时调用,确保 Serena 真正闭嘴,而不是等已 schedule 的 buffer 播完。
         """
+        with self._playback_lock:
+            self._playback_writes_since_flush = 0
+            self._playback_active.clear()
+            self._playback_drained.set()
         try:
             self._send(_PLAYBACK_FLUSH, b"")
         except Exception:
             pass
-        self._playback_active.clear()
-        self._playback_drained.set()
 
     def wait_playback_drained(self, timeout: float | None = None) -> bool:
         """等待扬声器真正播完当前所有已排队的 PCM。"""
+        if not self._playback_active.is_set():
+            return True
         return self._playback_drained.wait(timeout=timeout)
 
     @property
@@ -377,6 +412,10 @@ class MacOSVoiceIO(AudioIO):
             try:
                 msg_type, payload = read_message(sock)
             except (ConnectionError, OSError):
+                # helper 异常退出时解除等待，避免播放/退出卡死。
+                with self._playback_lock:
+                    self._playback_active.clear()
+                    self._playback_drained.set()
                 return
             if msg_type == _CAPTURE_PCM:
                 if len(payload) < 4:
@@ -386,15 +425,21 @@ class MacOSVoiceIO(AudioIO):
                 if not pcm:
                     continue
                 # 固定 30ms framer:累计 buffer,切 960-byte 帧
-                with self._frame_buffer_lock:
-                    self._frame_buffer.extend(pcm)
-                    while len(self._frame_buffer) >= _FRAME_BYTES:
-                        frame = bytes(self._frame_buffer[:_FRAME_BYTES])
-                        del self._frame_buffer[:_FRAME_BYTES]
+                self._frame_buffer.extend(pcm)
+                while len(self._frame_buffer) >= _FRAME_BYTES:
+                    frame = bytes(self._frame_buffer[:_FRAME_BYTES])
+                    del self._frame_buffer[:_FRAME_BYTES]
+                    try:
+                        self._capture_queue.put_nowait((frame, sample_rate))
+                    except queue.Full:
+                        try:
+                            self._capture_queue.get_nowait()
+                        except queue.Empty:
+                            pass
                         try:
                             self._capture_queue.put_nowait((frame, sample_rate))
                         except queue.Full:
-                            pass  # 满 → 丢最旧
+                            pass
             elif msg_type == _PONG:
                 pass  # 未来用于心跳
             elif msg_type == _ERROR:
@@ -402,20 +447,21 @@ class MacOSVoiceIO(AudioIO):
             elif msg_type == _STATS:
                 pass
             elif msg_type == _PLAYBACK_DRAINED:
-                # commit 07+ fix:Swift 端扬声器已播完,更新 playback 状态
-                self._playback_active.clear()
-                self._playback_drained.set()
+                # 校验序号（如 helper 附带 4 字节已播计数），忽略上一块音频迟到的 drained。
+                with self._playback_lock:
+                    if len(payload) >= 4:
+                        acked = struct.unpack(">I", payload[:4])[0]
+                        if acked < self._playback_writes_since_flush:
+                            continue
+                    self._playback_active.clear()
+                    self._playback_drained.set()
 
     def _check_capture_health(self, timeout_s: float, min_frames: int, min_peak: int) -> None:
-        """启动健康检查:检查 helper 进程存活,不消耗 socket 数据(避免与 _reader_loop 竞争)。
+        """启动健康检查:检查 helper 进程存活与 socket 连接状态。
 
         最佳努力诊断,不抛异常。失败时只打 warning 日志,不阻塞启动流程。
         真正的静音检测由 Swift helper 的 ERROR 消息处理(见 _reader_loop)。
         """
-        import time
-        # 给 helper 一些时间开始 capture(Engine 启动 + tap 安装需要时间)
-        time.sleep(0.5)
-        # 检查 helper 进程是否存活
         proc = self._helper_process
         if proc is not None and proc.poll() is not None:
             try:
@@ -427,7 +473,6 @@ class MacOSVoiceIO(AudioIO):
                 rc,
             )
             return
-        # 检查 socket 是否 alive
         sock = self._socket
         if sock is None:
             log.warning("macos-voice-io socket 未连接")

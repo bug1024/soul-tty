@@ -371,6 +371,20 @@ class FloorManager:
             self._last_partial_disposition = UserPartialDisposition.INTERRUPT
             return True
 
+    def _reset_utterance_locked(
+        self,
+        disposition: UserPartialDisposition,
+        *,
+        clear_interrupted: bool = True,
+    ) -> None:
+        if clear_interrupted:
+            self._utterance_interrupted = False
+        self._utterance_started_during_agent = False
+        self._utterance_agent_text = ""
+        self._last_partial_disposition = disposition
+        self._partial_candidate = ""
+        self._partial_candidate_updates = 0
+
     def user_final(
         self,
         text: str,
@@ -388,16 +402,13 @@ class FloorManager:
         - 真打断 → INTERRUPT(如果之前已 INTERRUPTED)或 USER
         """
         cleaned = text.strip() if text else ""
+        interrupt_cb = None
         with self._lock:
             # 空/已过滤 FINAL 不能抢走话权，更不能清掉 agent echo reference。
             if not cleaned:
                 if self._state in (FloorState.USER_SPEAKING, FloorState.INTERRUPTED):
                     self._state = FloorState.IDLE
-                self._utterance_interrupted = False
-                self._utterance_agent_text = ""
-                self._last_partial_disposition = UserPartialDisposition.HOLD
-                self._partial_candidate = ""
-                self._partial_candidate_updates = 0
+                self._reset_utterance_locked(UserPartialDisposition.HOLD)
                 return UserFinalDisposition.IGNORED
 
             # 使用 utterance 固定参考，而不是仅依赖此刻是否仍在 grace 内。
@@ -406,11 +417,7 @@ class FloorManager:
                 # 如果 grace period 导致 IDLE→USER_SPEAKING,恢复 IDLE
                 if self._state in (FloorState.USER_SPEAKING, FloorState.INTERRUPTED):
                     self._state = FloorState.IDLE
-                self._utterance_interrupted = False
-                self._utterance_agent_text = ""
-                self._last_partial_disposition = UserPartialDisposition.ECHO
-                self._partial_candidate = ""
-                self._partial_candidate_updates = 0
+                self._reset_utterance_locked(UserPartialDisposition.ECHO)
                 return UserFinalDisposition.ECHO
 
             # 2) backchannel
@@ -420,11 +427,7 @@ class FloorManager:
                 and is_backchannel(cleaned)
             ):
                 self._pending_backchannel = cleaned
-                self._utterance_interrupted = False
-                self._utterance_agent_text = ""
-                self._last_partial_disposition = UserPartialDisposition.BACKCHANNEL
-                self._partial_candidate = ""
-                self._partial_candidate_updates = 0
+                self._reset_utterance_locked(UserPartialDisposition.BACKCHANNEL)
                 return UserFinalDisposition.BACKCHANNEL
 
             # 待机时孤立的“嗯/啊/哦”通常是环境噪声触发后的 ASR 猜词，且
@@ -436,11 +439,7 @@ class FloorManager:
                 and is_backchannel(cleaned)
             ):
                 self._state = FloorState.IDLE
-                self._utterance_interrupted = False
-                self._utterance_agent_text = ""
-                self._last_partial_disposition = UserPartialDisposition.HOLD
-                self._partial_candidate = ""
-                self._partial_candidate_updates = 0
+                self._reset_utterance_locked(UserPartialDisposition.HOLD)
                 return UserFinalDisposition.IGNORED
 
             # 待机时的单个汉字（实测底噪会偶发被猜成“这”）信息量不足，
@@ -480,11 +479,7 @@ class FloorManager:
             ):
                 if self._state in (FloorState.USER_SPEAKING, FloorState.INTERRUPTED):
                     self._state = FloorState.IDLE
-                self._utterance_interrupted = False
-                self._utterance_agent_text = ""
-                self._last_partial_disposition = UserPartialDisposition.HOLD
-                self._partial_candidate = ""
-                self._partial_candidate_updates = 0
+                self._reset_utterance_locked(UserPartialDisposition.HOLD)
                 return UserFinalDisposition.IGNORED
 
             if (
@@ -493,11 +488,7 @@ class FloorManager:
                 and normalized_final not in _SINGLE_CHAR_WAKE_WORDS
             ):
                 self._state = FloorState.IDLE
-                self._utterance_interrupted = False
-                self._utterance_agent_text = ""
-                self._last_partial_disposition = UserPartialDisposition.HOLD
-                self._partial_candidate = ""
-                self._partial_candidate_updates = 0
+                self._reset_utterance_locked(UserPartialDisposition.HOLD)
                 return UserFinalDisposition.IGNORED
 
             # 播放期间如果此前没有足够稳定的 partial，也不是明确制止词，
@@ -510,10 +501,9 @@ class FloorManager:
                 and not strong_interrupt
                 and self._partial_candidate_updates < self._partial_confirmations
             ):
-                self._utterance_agent_text = ""
-                self._last_partial_disposition = UserPartialDisposition.HOLD
-                self._partial_candidate = ""
-                self._partial_candidate_updates = 0
+                self._reset_utterance_locked(
+                    UserPartialDisposition.HOLD, clear_interrupted=False
+                )
                 return UserFinalDisposition.IGNORED
 
             # 3) 真插话:partial 阶段没来得及触发,但 final 到达时仍 AGENT_SPEAKING
@@ -527,29 +517,29 @@ class FloorManager:
 
             if was_interrupted and cleaned:
                 self._last_interrupt_text = cleaned
-                if self._on_interrupt is not None:
-                    try:
-                        self._on_interrupt(cleaned)
-                    except Exception:
-                        pass
+                interrupt_cb = self._on_interrupt
 
             if cleaned:
                 self._pending_backchannel = None
 
             self._state = FloorState.IDLE
-            self._utterance_interrupted = False
-            self._utterance_started_during_agent = False
             self._agent_text = ""
-            self._utterance_agent_text = ""
-            self._last_partial_disposition = UserPartialDisposition.USER
-            self._partial_candidate = ""
-            self._partial_candidate_updates = 0
+            self._reset_utterance_locked(UserPartialDisposition.USER)
 
-            return (
+            disposition = (
                 UserFinalDisposition.INTERRUPT
                 if was_interrupted
                 else UserFinalDisposition.USER
             )
+
+        # 在锁外触发回调，防止回调重入 FloorManager 引发死锁。
+        if interrupt_cb is not None:
+            try:
+                interrupt_cb(cleaned)
+            except Exception:
+                pass
+
+        return disposition
 
     def agent_start(self) -> None:
         with self._lock:

@@ -194,6 +194,19 @@ class DuplexListener:
             # 单帧识别失败不应打断后续帧;记一次 partial 丢弃即可。
             return
 
+        session_active = bool(getattr(self._session, "active", False))
+        if near_end and session_active:
+            self._utterance_near_end = True
+
+        if not updates:
+            # 空 endpoint：session 已结束但未产出文本，必须释放 active 状态并发 SPEECH_END，
+            # 防止 _was_active / _utterance_near_end 粘连导致 FloorManager 卡在 USER_SPEAKING。
+            if self._was_active and not session_active:
+                self._was_active = False
+                self._utterance_near_end = False
+                self._enqueue(DuplexEvent(DuplexEventKind.SPEECH_END))
+            return
+
         for update in updates:
             if near_end and (bool(update.text) or self._session.active):
                 self._utterance_near_end = True
@@ -264,16 +277,18 @@ class DuplexListener:
         return events
 
     def _enqueue(self, event: DuplexEvent) -> None:
-        """``put_nowait`` 入队;满时丢最旧,保留最新事件流。"""
+        """``put_nowait`` 入队;满时优先丢弃最旧的非 FINAL 事件，避免吞掉用户完整句。"""
         try:
             self._events.put_nowait(event)
         except queue.Full:
-            try:
-                self._events.get_nowait()
-            except queue.Empty:
-                pass
-            try:
-                self._events.put_nowait(event)
-            except queue.Full:
-                # 极端并发:连续 full 时直接丢弃,不阻塞回调线程。
-                pass
+            with self._events.mutex:
+                q = self._events.queue
+                if q:
+                    drop_idx = 0
+                    for idx, existing in enumerate(q):
+                        if existing.kind != DuplexEventKind.FINAL:
+                            drop_idx = idx
+                            break
+                    del q[drop_idx]
+                    q.append(event)
+                    self._events.not_empty.notify()

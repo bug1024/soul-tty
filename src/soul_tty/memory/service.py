@@ -145,15 +145,19 @@ class MemoryService:
     # --- 读取 -------------------------------------------------------
 
     def known_facts(
-        self, *, persona_id: str, recent_experience: int = 10
+        self,
+        *,
+        persona_id: str,
+        recent_experience: int = 10,
+        max_global: int = 50,
     ) -> list[dict]:
-        """供抽取器拼 prompt：全部 global + 目标人格最近 N 条 experience。
+        """供抽取器拼 prompt：重要度靠前的 global 记忆 + 目标人格最近 N 条 experience。
 
         以 dict 返回（不是 Memory）让抽取器层不必感知 dataclass 字段。
         """
         if not self.available:
             return []
-        rows = self._store.list(scope=SCOPE_GLOBAL)
+        rows = self._store.list(scope=SCOPE_GLOBAL, limit=max_global)
         rows.extend(
             self._store.list(
                 scope=SCOPE_PERSONA,
@@ -206,26 +210,17 @@ class MemoryService:
         return render_recall(found)
 
     def presence(self, *, persona_id: str = "") -> MemoryPresence:
-        """返回当前人格可见的长期记忆摘要。
-
-        全局画像/偏好与当前人格的共同经历合并计数；“最近想起”只来自本次
-        会话真实发生过的 recall，不拿“最近写入”冒充“最近想起”。
-        """
+        """返回当前人格可见的长期记忆摘要（使用 SQL 聚合查询，不拉取全表）。"""
         if not self.available:
             return MemoryPresence()
-        global_rows = self._store.list(scope=SCOPE_GLOBAL)
-        experiences = self._store.list(
-            scope=SCOPE_PERSONA,
-            persona_id=persona_id,
-            types=(TYPE_EXPERIENCE,),
+        count, experience_count, latest_id = self._store.summary(
+            persona_id=persona_id
         )
-        rows = [*global_rows, *experiences]
-        latest_id = max((row.id for row in rows), default=None)
         with self._presence_lock:
             recent_recall = self._recent_recall
         return MemoryPresence(
-            count=len(rows),
-            experience_count=len(experiences),
+            count=count,
+            experience_count=experience_count,
             recent_recall=recent_recall,
             latest_id=latest_id,
         )

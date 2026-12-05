@@ -105,14 +105,14 @@ def load_state(path: Path) -> AgencyState:
     return AgencyState.from_dict(payload) if isinstance(payload, dict) else AgencyState()
 
 
+from ..atomic_io import atomic_write_text
+
+
 def save_state(path: Path, state: AgencyState) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_suffix(".tmp")
-    temporary.write_text(
+    atomic_write_text(
+        path,
         json.dumps(state.to_dict(), ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8",
     )
-    temporary.replace(path)
 
 
 def continuity_update(

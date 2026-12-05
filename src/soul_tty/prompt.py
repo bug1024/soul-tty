@@ -76,13 +76,12 @@ def builder() -> SystemPromptBuilder:
 
 
 def render_datetime_context() -> str:
-    """渲染当前日期时间上下文字符串，供 LLM 感知"现在是什么时候"。"""
+    """渲染当前日期与时段上下文，避免分钟级变动频繁令 LLM KV Cache 失效。"""
     now = datetime.now()
     weekday_names = ["星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日"]
     period = _day_period(now.hour)
     return (
         f"当前时间：{now.year}年{now.month}月{now.day}日 {weekday_names[now.weekday()]}，{period}。"
-        f"现在是 {now.hour}点{now.minute}分。"
     )
 
 

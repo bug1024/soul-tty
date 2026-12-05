@@ -209,16 +209,16 @@ def load_state(path: Path) -> RelationshipState:
     )
 
 
+from ..atomic_io import atomic_write_text
+
+
 def save_state(path: Path, state: RelationshipState) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_suffix(".tmp")
     durable = asdict(state)
     durable.pop("inner_voice", None)
-    temporary.write_text(
+    atomic_write_text(
+        path,
         json.dumps(durable, ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8",
     )
-    temporary.replace(path)
 
 
 def apply_evaluation(

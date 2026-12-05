@@ -2,6 +2,7 @@
 
 import argparse
 import os
+import signal
 import sys
 import threading
 import time
@@ -25,7 +26,7 @@ def _on_emotion_update(emotion_service, snap) -> None:
     """EmotionService 可视化与 prompt 热更新共用一份快照。"""
     terminal.update_emotion(snap)
     if snap.should_update_prompt:
-        emit_emotion_update(emotion_service, snap)
+        conversation.emit_emotion_update(emotion_service, snap)
 
 
 def _main() -> None:
@@ -68,9 +69,9 @@ def _main() -> None:
     )
     args = parser.parse_args()
 
-    # 把 CLI 显式传入的值回写到环境变量,让 config.AUDIO_IO_BACKEND 立即
-    # 反映调用方的选择(此时其它模块尚未 import,因此必须在最早期处理)。
+    # 把 CLI 显式传入的值同时回写到环境变量与 config 模块属性。
     os.environ["AUDIO_IO_BACKEND"] = args.audio_backend
+    config.AUDIO_IO_BACKEND = args.audio_backend
 
     if args.command == "personas":
         for persona in available_personas():
@@ -119,14 +120,24 @@ def _main() -> None:
         parser.error(str(exc))
 
     apply_persona(persona)
+    if persona.appearance.avatar is not None:
+        conversation.set_memory_persistence_allowed(
+            persona.appearance.avatar.outfit.memory_enabled
+        )
     terminal.configure(persona)
 
-    # 日期时间段落：启动时写入，之后每分钟热更新一次
-    prompt.builder().set_section("datetime", prompt.render_datetime_context())
+    # 日期与时段段落：启动时写入，仅在跨日期/跨时段时才刷新，避免破坏 KV Cache
+    _last_datetime_ctx = prompt.render_datetime_context()
+    prompt.builder().set_section("datetime", _last_datetime_ctx)
     prompt.refresh()
 
     def _refresh_datetime() -> None:
-        prompt.builder().set_section("datetime", prompt.render_datetime_context())
+        nonlocal _last_datetime_ctx
+        rendered = prompt.render_datetime_context()
+        if rendered == _last_datetime_ctx:
+            return
+        _last_datetime_ctx = rendered
+        prompt.builder().set_section("datetime", rendered)
         current = prompt.refresh()
         chat = getattr(conversation, "_active_chat", None)
         if chat is not None:
@@ -143,7 +154,6 @@ def _main() -> None:
     if config.EMOTION_ENABLED:
         from .emotion import EmotionService
         from .emotion.state import load_runtime, save_runtime
-        from .conversation import emit_emotion_update
 
         existing = load_runtime(config.SOUL_TTY_STATE_DIR)
         save_runtime(config.SOUL_TTY_STATE_DIR, existing + 1)
@@ -152,7 +162,7 @@ def _main() -> None:
         emotion_service = EmotionService(
             persona_id=persona.id,
             baseline=baseline,
-            state_dir=config.SOUL_TTY_STATE_DIR,
+            state_dir=config.SOUL_TTY_STATE_DIR if config.EMOTION_PERSIST else None,
             jitter=0.1,
             ema_rate=config.EMOTION_EMA_RATE,
             delta_cap=config.EMOTION_DELTA_CAP,
@@ -164,11 +174,11 @@ def _main() -> None:
             decay_interval_s=config.EMOTION_DECAY_INTERVAL_S,
             idle_threshold_s=config.EMOTION_IDLE_THRESHOLD_S,
         )
-        apply_persona(persona)
         prompt.builder().set_section("emotion", emotion_service.render_context())
         prompt.refresh()
         emotion_service.start_decay_thread()
         terminal.configure_emotion(emotion_service)
+        conversation.set_user_activity_provider(emotion_service.user_activity)
         # TTS 链路：每段回答开始时取一次 emotion snapshot 作为 instruct，
         # 整段播放期间锁定同一份指令，避免同一句话中途换语气。
         conversation.set_emotion_instruct_provider(
@@ -305,11 +315,14 @@ def _main() -> None:
                 else "calm"
             )
             terminal.update_relationship(state, mood=current_mood)
-            # 同步更新 Bond Context 到 system prompt
+            # 同步更新 Bond Context 到 system prompt 并推送给活跃 Chat
             prompt.builder().set_section(
                 "bond", reflection.render_bond_context(state)
             )
-            prompt.refresh()
+            current_prompt = prompt.refresh()
+            active_chat = getattr(conversation, "_active_chat", None)
+            if active_chat is not None:
+                active_chat.update_system_prompt(current_prompt)
 
         def on_evaluation_result(payload: dict) -> None:
             """把 Reflection 的状态分量分发给各自服务。"""
@@ -380,12 +393,12 @@ def _main() -> None:
                 prompt.builder().set_section(
                     "profile", memory_service.render_resident_context()
                 )
-                prompt.refresh()
+                current_prompt = prompt.refresh()
                 conversation_active = getattr(
                     conversation, "_active_chat", None
                 )
                 if conversation_active is not None:
-                    conversation_active.update_system_prompt(prompt.refresh())
+                    conversation_active.update_system_prompt(current_prompt)
                 terminal.update_memory(
                     memory_service.presence(persona_id=persona.id)
                 )
@@ -498,11 +511,7 @@ def _main() -> None:
                 if relationship_service is not None
                 else None
             )
-            current_mood = (
-                emotion_service.snapshot().mood
-                if emotion_service is not None
-                else "calm"
-            )
+            snap = emotion_service.snapshot() if emotion_service is not None else None
             return llm.generate_outfit_greeting(
                 aux_model,
                 persona.display_name,
@@ -510,122 +519,142 @@ def _main() -> None:
                 outfit.label,
                 outfit.description,
                 relationship_tier=state.level if state is not None else "",
-                mood=current_mood,
-                expression=emotion_service.snapshot().expression if emotion_service is not None else "neutral",
+                mood=snap.mood if snap is not None else "calm",
+                expression=snap.expression if snap is not None else "neutral",
             )
 
     terminal.configure_outfit_greetings(outfit_greeting_generator)
 
-    dashboard_started = terminal.splash(
-        model=main_model,
-        tts=_tts_description(),
-    )
-    if (
-        dashboard_started
-        and config.LLM_GREETING_ENABLED
-    ):
-        period = terminal.day_period()
-        initial_outfit = (
-            persona.appearance.avatar.selected_outfit
-            if persona.appearance.avatar is not None
-            else None
-        )
+    # 注册 SIGTERM / SIGHUP 处理器，确保收到终止信号时也走 finally 恢复终端状态。
+    prev_sigterm = signal.getsignal(signal.SIGTERM)
+    prev_sighup = signal.getsignal(signal.SIGHUP) if hasattr(signal, "SIGHUP") else None
 
-        def refresh_greeting() -> None:
-            started_at = time.perf_counter()
-            try:
-                welcome = terminal.welcome_context()
-                greeting = llm.generate_greeting(
-                    aux_model,
-                    persona.display_name,
-                    period,
-                    relationship_tier=(
-                        relationship_state.level if relationship_state else ""
-                    ),
-                    repeat_launch=launch_context.repeat_launch,
-                    special=launch_context.special_greeting,
-                    presence_scene=welcome.scene if welcome else "",
-                    presence_state=welcome.state if welcome else "",
-                    presence_description=welcome.description if welcome else "",
+    def _handle_terminate(signum, _frame) -> None:
+        raise KeyboardInterrupt()
+
+    try:
+        signal.signal(signal.SIGTERM, _handle_terminate)
+        if hasattr(signal, "SIGHUP"):
+            signal.signal(signal.SIGHUP, _handle_terminate)
+    except ValueError:
+        pass  # 非主线程测试环境
+
+    audio_io = None
+    one_shot = bool(args.text or args.file)
+    try:
+        # 单次 --text / --file 不进入备用屏 Dashboard，避免退出清屏吞掉输出。
+        dashboard_started = (
+            False
+            if one_shot
+            else terminal.splash(
+                model=main_model,
+                tts=_tts_description(),
+            )
+        )
+        if (
+            dashboard_started
+            and config.LLM_GREETING_ENABLED
+        ):
+            period = terminal.day_period()
+            initial_outfit = (
+                persona.appearance.avatar.selected_outfit
+                if persona.appearance.avatar is not None
+                else None
+            )
+
+            def refresh_greeting() -> None:
+                started_at = time.perf_counter()
+                try:
+                    welcome = terminal.welcome_context()
+                    greeting = llm.generate_greeting(
+                        aux_model,
+                        persona.display_name,
+                        period,
+                        relationship_tier=(
+                            relationship_state.level if relationship_state else ""
+                        ),
+                        repeat_launch=launch_context.repeat_launch,
+                        special=launch_context.special_greeting,
+                        presence_scene=welcome.scene if welcome else "",
+                        presence_state=welcome.state if welcome else "",
+                        presence_description=welcome.description if welcome else "",
+                    )
+                except Exception:
+                    observability.exception(
+                        "aux.greeting.error",
+                        "动态欢迎语生成失败",
+                        duration_ms=observability.elapsed_ms(started_at),
+                    )
+                    return
+                observability.event(
+                    "aux.greeting.complete",
+                    duration_ms=observability.elapsed_ms(started_at),
+                    generated=bool(greeting),
                 )
+                if greeting:
+                    terminal.update_greeting(greeting, outfit_id=initial_outfit)
+
+            threading.Thread(target=refresh_greeting, daemon=True).start()
+        if dashboard_started:
+            idle_generator = None
+            if config.LLM_IDLE_EMOTION_ENABLED:
+                last_idle_llm_at = 0.0
+
+                def idle_generator() -> str | None:
+                    nonlocal last_idle_llm_at
+                    now = time.monotonic()
+                    if (
+                        now - last_idle_llm_at
+                        < config.LLM_IDLE_EMOTION_MIN_INTERVAL_S
+                    ):
+                        return None
+                    last_idle_llm_at = now
+                    snap = (
+                        emotion_service.snapshot()
+                        if emotion_service is not None
+                        else None
+                    )
+                    return llm.generate_idle_emotion(
+                        aux_model,
+                        persona.display_name,
+                        terminal.day_period(),
+                        relationship_tier=(
+                            relationship_service.state.level
+                            if relationship_service is not None
+                            else ""
+                        ),
+                        mood=snap.mood if snap is not None else "calm",
+                        expression=snap.expression if snap is not None else "neutral",
+                    )
+
+            terminal.start_idle_emotions(idle_generator)
+
+        # commit 07+:duplex + macos_voice 路径下提前创建 audio_io 并注入 tts,
+        # 让 StreamingSpeaker._play_loop 把 TTS 也推到 AVAudioEngine,voice-processing
+        # 才能拿到 playback reference(完整外放 AEC,不再依赖耳机)。
+        if config.DUPLEX_ENABLED and config.AUDIO_IO_BACKEND == "macos_voice":
+            from .audio.io import get_audio_io as _get_audio_io
+            from .audio import tts as _tts
+
+            audio_io = _get_audio_io("macos_voice")
+            audio_started_at = time.perf_counter()
+            try:
+                audio_io.start()
             except Exception:
                 observability.exception(
-                    "aux.greeting.error",
-                    "动态欢迎语生成失败",
-                    duration_ms=observability.elapsed_ms(started_at),
+                    "startup.audio_io.error",
+                    "macOS Voice I/O 启动失败",
+                    duration_ms=observability.elapsed_ms(audio_started_at),
                 )
-                return
+                raise
             observability.event(
-                "aux.greeting.complete",
-                duration_ms=observability.elapsed_ms(started_at),
-                generated=bool(greeting),
-            )
-            if greeting:
-                terminal.update_greeting(greeting, outfit_id=initial_outfit)
-
-        threading.Thread(target=refresh_greeting, daemon=True).start()
-    if dashboard_started:
-        idle_generator = None
-        if config.LLM_IDLE_EMOTION_ENABLED:
-            last_idle_llm_at = 0.0
-
-            def idle_generator() -> str | None:
-                nonlocal last_idle_llm_at
-                now = time.monotonic()
-                if (
-                    now - last_idle_llm_at
-                    < config.LLM_IDLE_EMOTION_MIN_INTERVAL_S
-                ):
-                    return None
-                last_idle_llm_at = now
-                current_mood = (
-                    emotion_service.snapshot().mood
-                    if emotion_service is not None
-                    else "calm"
-                )
-                return llm.generate_idle_emotion(
-                    aux_model,
-                    persona.display_name,
-                    terminal.day_period(),
-                    relationship_tier=(
-                        relationship_service.state.level
-                        if relationship_service is not None
-                        else ""
-                    ),
-                    mood=current_mood,
-                    expression=emotion_service.snapshot().expression if emotion_service is not None else "neutral",
-                )
-
-        terminal.start_idle_emotions(idle_generator)
-
-    # commit 07+:duplex + macos_voice 路径下提前创建 audio_io 并注入 tts,
-    # 让 StreamingSpeaker._play_loop 把 TTS 也推到 AVAudioEngine,voice-processing
-    # 才能拿到 playback reference(完整外放 AEC,不再依赖耳机)。
-    audio_io = None
-    if config.DUPLEX_ENABLED and config.AUDIO_IO_BACKEND == "macos_voice":
-        from .audio.io import get_audio_io as _get_audio_io
-        from .audio import tts as _tts
-
-        audio_io = _get_audio_io("macos_voice")
-        audio_started_at = time.perf_counter()
-        try:
-            audio_io.start()
-        except Exception:
-            observability.exception(
-                "startup.audio_io.error",
-                "macOS Voice I/O 启动失败",
+                "startup.audio_io.ready",
                 duration_ms=observability.elapsed_ms(audio_started_at),
+                backend="macos_voice",
             )
-            raise
-        observability.event(
-            "startup.audio_io.ready",
-            duration_ms=observability.elapsed_ms(audio_started_at),
-            backend="macos_voice",
-        )
-        _tts.set_audio_io(audio_io)
+            _tts.set_audio_io(audio_io)
 
-    chat = llm.Chat(main_model)
-    try:
+        chat = llm.Chat(main_model)
         if args.text:
             conversation.answer_text(chat, args.text)
         elif args.file:
@@ -635,7 +664,14 @@ def _main() -> None:
     except KeyboardInterrupt:
         terminal.goodbye()
     finally:
+        try:
+            signal.signal(signal.SIGTERM, prev_sigterm)
+            if prev_sighup is not None and hasattr(signal, "SIGHUP"):
+                signal.signal(signal.SIGHUP, prev_sighup)
+        except ValueError:
+            pass
         _datetime_timer.set()
+        conversation.set_user_activity_provider(None)
         reflection.close()
         if emotion_service is not None:
             emotion_service.stop()

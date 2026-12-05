@@ -10,6 +10,7 @@ from datetime import datetime
 from pathlib import Path
 
 from . import config
+from .atomic_io import atomic_write_text
 
 _SAFE_ID = re.compile(r"[^0-9A-Za-z_.-]+")
 
@@ -70,9 +71,8 @@ def record_launch(
     )
 
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = path.with_suffix(".tmp")
-        temporary.write_text(
+        atomic_write_text(
+            path,
             json.dumps(
                 {
                     "last_started_at": now.isoformat(timespec="seconds"),
@@ -82,9 +82,7 @@ def record_launch(
                 indent=2,
             )
             + "\n",
-            encoding="utf-8",
         )
-        temporary.replace(path)
     except OSError:
         # 在场感状态不可写时静默降级，绝不阻塞主流程。
         pass

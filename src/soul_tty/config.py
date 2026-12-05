@@ -1,7 +1,43 @@
-"""配置:默认值均可通过环境变量覆盖。"""
+"""配置:默认值均可通过环境变量或项目根目录 .env 文件覆盖。"""
 
 import os
+import sys
 from pathlib import Path
+
+
+def load_dotenv(path: Path | None = None) -> None:
+    """轻量加载 .env（不覆盖已有环境变量）；pytest 测试环境默认跳过，确保测试确定性。"""
+    candidates = [path] if path is not None else [
+        Path.cwd() / ".env",
+        Path(__file__).resolve().parents[2] / ".env",
+    ]
+    for env_path in candidates:
+        if env_path is None or not env_path.is_file():
+            continue
+        try:
+            raw_lines = env_path.read_text(encoding="utf-8").splitlines()
+        except OSError:
+            continue
+        for raw in raw_lines:
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.startswith("export "):
+                line = line[7:].strip()
+            if "=" not in line:
+                continue
+            key, value = line.split("=", 1)
+            key = key.strip()
+            value = value.strip()
+            if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+                value = value[1:-1]
+            if key and key not in os.environ:
+                os.environ[key] = value
+        return
+
+
+if "pytest" not in sys.modules and os.environ.get("SOUL_TTY_NO_DOTENV") != "1":
+    load_dotenv()
 
 # 依赖服务地址(对应 scripts/registry.yaml)
 SHERPA_MODEL_DIR = os.environ.get(
@@ -202,8 +238,10 @@ BOND_ENABLED = os.environ.get("BOND_ENABLED", "1") not in (
     "false",
     "False",
 )
-RELATIONSHIP_LLM_URL = os.environ.get("RELATIONSHIP_LLM_URL", LLM_URL)
-RELATIONSHIP_LLM_MODEL = os.environ.get("RELATIONSHIP_LLM_MODEL", LLM_MODEL)
+RELATIONSHIP_LLM_URL = (
+    os.environ.get("RELATIONSHIP_LLM_URL") or _resolve_aux_url()
+).rstrip("/")
+RELATIONSHIP_LLM_MODEL = os.environ.get("RELATIONSHIP_LLM_MODEL", "")
 RELATIONSHIP_LLM_TIMEOUT = float(
     os.environ.get("RELATIONSHIP_LLM_TIMEOUT", "5")
 )
@@ -432,14 +470,15 @@ MLX_TTS_AUDIO_PADDING_S = float(
 )
 # Qwen3-TTS 偶发会在句子尚未说完时提前输出 EOS。先暂存一小段 PCM，
 # 若总时长明显不足则丢弃并重试一次，避免把残句直接送到扬声器。
+# 默认窗口收紧至 0.4–0.9s，在保留提前 EOS 拦截的同时降低首音延迟。
 MLX_TTS_EARLY_EOS_MIN_S = float(
-    os.environ.get("MLX_TTS_EARLY_EOS_MIN_S", "0.6")
+    os.environ.get("MLX_TTS_EARLY_EOS_MIN_S", "0.4")
 )
 MLX_TTS_EARLY_EOS_S_PER_CHAR = float(
-    os.environ.get("MLX_TTS_EARLY_EOS_S_PER_CHAR", "0.07")
+    os.environ.get("MLX_TTS_EARLY_EOS_S_PER_CHAR", "0.035")
 )
 MLX_TTS_EARLY_EOS_MAX_S = float(
-    os.environ.get("MLX_TTS_EARLY_EOS_MAX_S", "2.2")
+    os.environ.get("MLX_TTS_EARLY_EOS_MAX_S", "0.9")
 )
 MLX_TTS_EARLY_EOS_RETRIES = int(
     os.environ.get("MLX_TTS_EARLY_EOS_RETRIES", "1")

@@ -4,6 +4,8 @@ StreamingSpeaker:句子队列 -> 合成线程 -> 播放线程的流水线,
 LLM 边生成边切句送入,边合成边播放,降低首音延迟。
 """
 
+import atexit
+import contextlib
 import logging
 import math
 import queue
@@ -19,6 +21,44 @@ import sounddevice as sd
 
 from .. import config, observability
 from ..network import client_options
+
+_REAL_HTTPX_CLIENT = httpx.Client
+_TTS_HTTP_POOL: dict[tuple[str, float, bool], httpx.Client] = {}
+_TTS_HTTP_POOL_LOCK = threading.Lock()
+
+
+def _close_tts_http_pool() -> None:
+    with _TTS_HTTP_POOL_LOCK:
+        clients = list(_TTS_HTTP_POOL.values())
+        _TTS_HTTP_POOL.clear()
+    for client in clients:
+        try:
+            client.close()
+        except Exception:
+            pass
+
+
+atexit.register(_close_tts_http_pool)
+
+
+@contextlib.contextmanager
+def _tts_http_client(url: str, timeout: float):
+    """生产环境按端点复用持久 httpx.Client，避免每段重建 TCP 连接；测试 mock 时透传。"""
+    options = client_options(url, timeout)
+    if httpx.Client is not _REAL_HTTPX_CLIENT:
+        with httpx.Client(**options) as client:
+            yield client
+        return
+    key = (url.rstrip("/"), float(timeout), bool(options.get("trust_env", True)))
+    with _TTS_HTTP_POOL_LOCK:
+        client = _TTS_HTTP_POOL.get(key)
+        if client is None or client.is_closed:
+            client = _REAL_HTTPX_CLIENT(
+                **options,
+                limits=httpx.Limits(max_keepalive_connections=4, max_connections=8),
+            )
+            _TTS_HTTP_POOL[key] = client
+    yield client
 
 _SENTINEL = object()
 _MLX_SENTENCE = re.compile(r".+?(?:[。！？!?；;\n]+|$)", re.DOTALL)
@@ -247,9 +287,14 @@ def _queue_metered_audio_io(
     audio_io,
     pcm: bytes,
     timeline: _PlaybackLevelTimeline,
+    cancel: threading.Event | None = None,
 ) -> None:
     """整块排入 AudioIO，同时把同一份 PCM 副本送到口型旁路线。"""
+    if cancel is not None and cancel.is_set():
+        return
     pcm = apply_playback_gain(pcm)
+    if cancel is not None and cancel.is_set():
+        return
     audio_io.write_playback(pcm, config.TTS_SAMPLE_RATE)
     timeline.feed(pcm)
 
@@ -433,6 +478,7 @@ def _synthesize_mlx_segment(
     instruct: str = "",
     _allow_split_recovery: bool = True,
     _omit_instruct: bool = False,
+    _on_response: Callable[[object | None], None] | None = None,
 ) -> Iterator[bytes]:
     """合成一个完整句，并为随机采样退化设置硬上限。
 
@@ -501,18 +547,28 @@ def _synthesize_mlx_segment(
             with client.stream(
                 "POST", f"{config.MLX_TTS_URL}/v1/audio/speech", json=payload
             ) as resp:
-                resp.raise_for_status()
-                aligned = _aligned_pcm(resp.iter_bytes(chunk_size=8192), cancel)
-                for pcm in _trim_trailing_silence(aligned, max_audio_s):
-                    audio_bytes += len(pcm)
-                    if released:
-                        yield pcm
-                        continue
-                    held.append(pcm)
-                    if audio_bytes / bytes_per_second >= early_eos_floor_s:
-                        released = True
-                        yield from held
-                        held.clear()
+                if _on_response is not None:
+                    _on_response(resp)
+                try:
+                    resp.raise_for_status()
+                    aligned = _aligned_pcm(resp.iter_bytes(chunk_size=8192), cancel)
+                    for pcm in _trim_trailing_silence(aligned, max_audio_s):
+                        audio_bytes += len(pcm)
+                        if released:
+                            yield pcm
+                            continue
+                        held.append(pcm)
+                        if audio_bytes / bytes_per_second >= early_eos_floor_s:
+                            released = True
+                            yield from held
+                            held.clear()
+                finally:
+                    if _on_response is not None:
+                        _on_response(None)
+        except Exception:
+            if cancel is not None and cancel.is_set():
+                return
+            raise
         finally:
             audio_s = audio_bytes / bytes_per_second
             capped = audio_s >= max_audio_s - 0.02
@@ -589,10 +645,8 @@ def synthesize_mlx_stream(
     segments = _split_mlx_text(text)
     if not segments:
         return
-    # 一轮播报内复用本地 HTTP 连接，同时保留逐句模型请求和异常隔离。
-    with httpx.Client(
-        **client_options(config.MLX_TTS_URL, config.REQUEST_TIMEOUT)
-    ) as client:
+    # 复用持久 HTTP 连接池，同时保留逐句模型请求和异常隔离。
+    with _tts_http_client(config.MLX_TTS_URL, config.REQUEST_TIMEOUT) as client:
         for segment in segments:
             if cancel is not None and cancel.is_set():
                 return
@@ -606,19 +660,19 @@ def synthesize_mlx_semantic_segment(
     cancel: threading.Event | None = None,
     *,
     instruct: str = "",
+    _on_response: Callable[[object | None], None] | None = None,
 ) -> Iterator[bytes]:
     """把已由上层切好的语义段作为一个 TTS 请求，保留段内韵律上下文。"""
     segment = _complete_mlx_segment(text)
     if not segment or not _SPEAKABLE.search(segment):
         return
-    with httpx.Client(
-        **client_options(config.MLX_TTS_URL, config.REQUEST_TIMEOUT)
-    ) as client:
+    with _tts_http_client(config.MLX_TTS_URL, config.REQUEST_TIMEOUT) as client:
         yield from _synthesize_mlx_segment(
             segment,
             cancel,
             client,
             instruct=instruct,
+            _on_response=_on_response,
         )
 
 
@@ -740,7 +794,10 @@ def _speak_macos(text: str, cancel: threading.Event | None = None) -> None:
         ]
     )
     while process.poll() is None:
-        if cancel is not None and cancel.wait(0.05):
+        if cancel is None:
+            time.sleep(0.05)
+            continue
+        if cancel.wait(0.05):
             process.terminate()
             try:
                 process.wait(timeout=0.5)
@@ -777,6 +834,8 @@ class StreamingSpeaker:
         self._audio_io = audio_io if audio_io is not None else get_audio_io()
         self._sent_q: queue.Queue = queue.Queue()
         self._audio_q: queue.Queue = queue.Queue(maxsize=8)
+        self._resp_lock = threading.Lock()
+        self._active_resp = None
         target = self._macos_loop if config.TTS_BACKEND == "macos" else self._synth_loop
         self._synth_t = threading.Thread(target=target, daemon=True)
         self._play_t = (
@@ -802,6 +861,24 @@ class StreamingSpeaker:
             self._play_t.join(timeout=join_timeout)
         return False
 
+    def abort(self) -> None:
+        """打断时立即关闭在途 TTS 流并清空待合成队列。"""
+        self._drain(self._sent_q)
+        self._drain(self._audio_q)
+        with self._resp_lock:
+            resp = self._active_resp
+        if resp is not None:
+            close_fn = getattr(resp, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
+
+    def _set_active_resp(self, resp) -> None:
+        with self._resp_lock:
+            self._active_resp = resp
+
     def say(self, sentence: str):
         if not self._cancel.is_set() and not self._playback_failed.is_set():
             self._sent_q.put(sentence)
@@ -825,14 +902,20 @@ class StreamingSpeaker:
             pipeline_started_at = time.perf_counter()
             first_pcm_seen = False
             observability.event("tts.start", backend=config.TTS_BACKEND, mode="streaming")
-            while True:
-                s = self._sent_q.get()
+            while not self._cancel.is_set() and not self._playback_failed.is_set():
+                try:
+                    s = self._sent_q.get(timeout=0.05)
+                except queue.Empty:
+                    continue
                 if s is _SENTINEL:
                     break
                 try:
                     stream = (
                         synthesize_mlx_semantic_segment(
-                            s, self._cancel, instruct=self._instruct
+                            s,
+                            self._cancel,
+                            instruct=self._instruct,
+                            _on_response=self._set_active_resp,
                         )
                         if config.TTS_BACKEND == "mlx"
                         else synthesize_stream(
@@ -898,6 +981,8 @@ class StreamingSpeaker:
                     if pcm is _SENTINEL:
                         break
                     if pcm:
+                        if self._cancel.is_set():
+                            break
                         if not first_audio_seen:
                             first_audio_seen = True
                             observability.event("audio.playback_start")
@@ -906,14 +991,25 @@ class StreamingSpeaker:
                                 self._audio_io,
                                 pcm,
                                 timeline,
+                                cancel=self._cancel,
                             )
                         except Exception as e:
                             if not self._cancel.is_set():
                                 print(f"(TTS 播放失败: {e})")
                             self._playback_failed.set()
                             break
-                if not self._cancel.is_set():
+                if (
+                    first_audio_seen
+                    and not self._cancel.is_set()
+                    and not self._playback_failed.is_set()
+                ):
                     self._audio_io.wait_playback_drained(timeout=15.0)
+                elif self._cancel.is_set() and first_audio_seen:
+                    # 防止取消瞬间已有在途写入逃过主线程 flush，收尾再 flush 一次。
+                    try:
+                        self._audio_io.flush_playback()
+                    except Exception:
+                        pass
             else:
                 # 兼容路径:非 duplex(默认半双工/插话模式)仍自己开
                 # sd.RawOutputStream,跟 commit 02+ 行为一致。

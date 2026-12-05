@@ -39,15 +39,20 @@ class PortAudioIO(AudioIO):
         self._frame_bytes = sample_rate * 30 // 1000 * 2  # 30ms int16 mono
         self._capture_listeners: list[CaptureListener] = []
         self._listener_lock = threading.Lock()
-        self._capture_queue: "queue.Queue[bytes]" = queue.Queue()
+        self._capture_queue: "queue.Queue[bytes]" = queue.Queue(maxsize=256)
         self._capture_thread: Optional[threading.Thread] = None
         self._capture_stop = threading.Event()
         self._stream: Optional[sd.RawInputStream] = None
-        # commit 07+:playback 长连接 + 队列。
+        # commit 07+:playback 长连接 + 队列 + 播放状态跟踪。
         self._playback_stream: Optional[sd.RawOutputStream] = None
-        self._playback_queue: "queue.Queue[bytes | object]" = queue.Queue()
+        self._playback_queue: "queue.Queue[bytes | object]" = queue.Queue(maxsize=64)
         self._playback_thread: Optional[threading.Thread] = None
         self._playback_stop = threading.Event()
+        self._playback_lock = threading.Lock()
+        self._playback_in_flight = 0
+        self._playback_active = threading.Event()
+        self._playback_drained = threading.Event()
+        self._playback_drained.set()
         self._started = False
 
     # ── AudioIO protocol ───────────────────────────────────────────
@@ -91,6 +96,7 @@ class PortAudioIO(AudioIO):
             return
         self._capture_stop.set()
         self._playback_stop.set()
+        self.flush_playback()
         if self._stream is not None:
             try:
                 self._stream.stop()
@@ -134,18 +140,30 @@ class PortAudioIO(AudioIO):
             return
         if not self._started:
             return
+        with self._playback_lock:
+            self._playback_in_flight += 1
+            self._playback_active.set()
+            self._playback_drained.clear()
         try:
             self._playback_queue.put_nowait(pcm)
         except queue.Full:
             # 队列满:丢最旧,避免阻塞调用方(StreamingSpeaker 的 _play_loop)
+            dropped = False
             try:
                 self._playback_queue.get_nowait()
+                dropped = True
             except queue.Empty:
                 pass
             try:
                 self._playback_queue.put_nowait(pcm)
             except queue.Full:
-                pass
+                dropped = True
+            if dropped:
+                with self._playback_lock:
+                    self._playback_in_flight = max(0, self._playback_in_flight - 1)
+                    if self._playback_in_flight == 0:
+                        self._playback_active.clear()
+                        self._playback_drained.set()
 
     def add_capture_listener(self, listener: CaptureListener) -> None:
         with self._listener_lock:
@@ -165,16 +183,23 @@ class PortAudioIO(AudioIO):
         return tts.get_playback_gain()
 
     def flush_playback(self) -> None:
-        """PortAudioIO 同步写,没有已排队未播放的 buffer。"""
-        pass
+        """打断时立即清空已排队但尚未写入声卡的 PCM 块并重置播放状态。"""
+        with self._playback_queue.mutex:
+            self._playback_queue.queue.clear()
+        with self._playback_lock:
+            self._playback_in_flight = 0
+            self._playback_active.clear()
+            self._playback_drained.set()
 
     def wait_playback_drained(self, timeout: float | None = None) -> bool:
-        """PortAudioIO 同步写,write_playback 返回时已播完。"""
-        return True
+        """等待排队 PCM 写入完成。"""
+        if not self._playback_active.is_set():
+            return True
+        return self._playback_drained.wait(timeout=timeout)
 
     @property
     def playback_active(self) -> bool:
-        return False
+        return self._playback_active.is_set()
 
     # ── 内部 ────────────────────────────────────────────────────────
 
@@ -212,31 +237,28 @@ class PortAudioIO(AudioIO):
     def _playback_loop(self) -> None:
         """commit 07+:持续从 _playback_queue 拉 PCM 写到长连接 stream。
 
-        cancel 通过 stop() 唤醒(队列里 put SENTINEL + playback_stop)。
+        注意：上游 `_queue_metered_audio_io` 已应用 `apply_playback_gain`，
+        此处不再重复乘增益，避免 `gain²` 音量衰减或削波。
         """
         stream = self._playback_stream
-        gain = tts.get_playback_gain()
         try:
             while not self._playback_stop.is_set():
                 item = self._playback_queue.get()
                 if item is _PB_SENTINEL:
                     break
-                if stream is None:
-                    break
-                if not item:
-                    continue
-                # gain 实时读(支持 cancel 后调 set_playback_gain)
-                cur_gain = tts.get_playback_gain()
-                if cur_gain != gain:
-                    gain = cur_gain
-                if gain == 1.0:
-                    stream.write(item)
-                else:
-                    import numpy as np
-                    arr = np.frombuffer(item, dtype="<i2").astype(np.float32)
-                    arr *= gain
-                    np.clip(arr, -32768, 32767, out=arr)
-                    stream.write(arr.astype("<i2").tobytes())
+                try:
+                    if stream is None:
+                        break
+                    if item:
+                        stream.write(item)
+                finally:
+                    with self._playback_lock:
+                        self._playback_in_flight = max(0, self._playback_in_flight - 1)
+                        if self._playback_in_flight == 0:
+                            self._playback_active.clear()
+                            self._playback_drained.set()
         except Exception:
-            # playback 异常不传播(只影响本 stream)
-            pass
+            with self._playback_lock:
+                self._playback_in_flight = 0
+                self._playback_active.clear()
+                self._playback_drained.set()

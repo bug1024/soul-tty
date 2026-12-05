@@ -31,6 +31,8 @@ MEMORY_RECALL_HINTS: tuple[str, ...] = (
     "说过",
     "提过",
     "有没有印象",
+    "remember",
+    "last time",
 )
 
 # 打分前从 query 里剥掉的口语填充成分。
@@ -93,12 +95,22 @@ def _denoise(query: str) -> str:
 
 def is_recall_query(text: str) -> bool:
     """用户是否在主动提起过去。不命中就整条检索链路都不执行。"""
-    return any(hint in (text or "") for hint in MEMORY_RECALL_HINTS)
+    lowered = (text or "").lower()
+    return any(hint in lowered for hint in MEMORY_RECALL_HINTS)
+
+
+def _query_bigrams(query: str) -> set[str]:
+    """剥离口语填充词后按空白分段取 bigram，避免把无关词跨越空隙粘成假二元组。"""
+    denoised = _denoise(query)
+    grams: set[str] = set()
+    for part in denoised.split():
+        grams.update(bigrams(part))
+    return grams
 
 
 def relevance(query: str, content: str) -> float:
     """query 中有多少信息量落在这条记忆上，0~1。"""
-    query_grams = bigrams(_denoise(query))
+    query_grams = _query_bigrams(query)
     if not query_grams:
         return 0.0
     content_grams = bigrams(content)
