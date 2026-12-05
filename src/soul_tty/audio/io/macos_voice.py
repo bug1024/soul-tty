@@ -219,13 +219,20 @@ class MacOSVoiceIO(AudioIO):
 
     def _terminate_helper(self) -> None:
         proc = self._helper_process
-        if proc is not None and proc.poll() is None:
-            try:
-                proc.terminate()
-                proc.wait(timeout=2.0)
-            except Exception:
+        if proc is not None:
+            if proc.poll() is None:
                 try:
-                    proc.kill()
+                    proc.terminate()
+                    proc.wait(timeout=2.0)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+            stderr = getattr(proc, "stderr", None)
+            if stderr is not None:
+                try:
+                    stderr.close()
                 except Exception:
                     pass
         self._helper_process = None

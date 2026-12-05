@@ -554,8 +554,20 @@ def _answer(
                 pcm,
                 on_speech_queued,
             )
-        except Exception:
+        except Exception as exc:
             observability.exception("answer.error", "主对话回答失败")
+            if cancel is None or not cancel.is_set():
+                endpoint = (
+                    config.PRIVATE_LLM_URL
+                    if not _memory_persistence_allowed
+                    else config.LLM_URL
+                )
+                if type(exc).__name__ == "ConnectError":
+                    terminal.warning(
+                        f"无法连接 LLM 服务（{endpoint}），请确认本地模型服务已启动"
+                    )
+                else:
+                    terminal.warning(f"LLM 请求失败（{endpoint}）: {exc}")
             # answer_start() 已把仪表盘切到 thinking；失败时恢复可交互状态，
             # 避免用户看到永久“正在思考”。
             terminal.listening()

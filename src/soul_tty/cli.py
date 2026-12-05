@@ -579,12 +579,16 @@ def _main() -> None:
                         presence_state=welcome.state if welcome else "",
                         presence_description=welcome.description if welcome else "",
                     )
-                except Exception:
+                except Exception as exc:
                     observability.exception(
                         "aux.greeting.error",
                         "动态欢迎语生成失败",
                         duration_ms=observability.elapsed_ms(started_at),
                     )
+                    if type(exc).__name__ == "ConnectError":
+                        terminal.warning(
+                            f"无法连接 LLM 服务（{config._resolve_aux_url()}），请确认本地模型服务已启动"
+                        )
                     return
                 observability.event(
                     "aux.greeting.complete",
